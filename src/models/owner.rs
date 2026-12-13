@@ -55,7 +55,7 @@ mod private {
 /// A model that holds stock, such as a cart or an order, as Cashier's `Billable` is. Implement
 /// it with an empty `impl`:
 ///
-/// ```ignore
+/// ```no_run
 /// use laravel::model::model;
 /// use laravel_inventory::prelude::*;
 ///

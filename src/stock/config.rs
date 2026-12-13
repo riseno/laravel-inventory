@@ -30,7 +30,6 @@ pub struct InventoryConfig {
 }
 
 impl InventoryConfig {
-    #[allow(dead_code, reason = "step 2's holds read it")]
     pub(crate) fn current() -> Self {
         laravel::config().section::<Self>().clone()
     }

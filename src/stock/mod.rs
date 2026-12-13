@@ -13,14 +13,13 @@ mod hold;
 #[allow(unused_imports, reason = "step 4 fills it")]
 pub use adjust::*;
 pub use config::InventoryConfig;
-#[allow(unused_imports, reason = "step 2 fills it")]
 pub use hold::*;
 
 /// What changes stock: holds for carts and orders, and adjustments with a reason. Every change is
 /// one conditional update of the variant's stock row and a movement in the log, so two servers
 /// can't both take the last one.
 ///
-/// ```ignore
+/// ```no_run
 /// use laravel_inventory::prelude::*;
 ///
 /// # async fn example(variant: Variant, cart: impl HoldsStock) -> laravel::Result<()> {

@@ -16,7 +16,7 @@ use crate::models::HoldStatus;
 /// logged at `debug`. [`InventoryError`] checks which it is, and [`Error::from_laravel`] gets it
 /// back to match on its fields:
 ///
-/// ```ignore
+/// ```no_run
 /// use laravel_inventory::prelude::*;
 ///
 /// # async fn example(variant: Variant, cart: impl HoldsStock) -> laravel::Result<()> {
@@ -206,7 +206,7 @@ macro_rules! checks {
         /// `error.is_not_enough_stock()`. It's in the prelude. [`Error::from_laravel`] gets the
         /// refusal back, to match on its fields.
         ///
-        /// ```ignore
+        /// ```no_run
         /// use laravel_inventory::prelude::*;
         ///
         /// # async fn example(variant: Variant, cart: impl HoldsStock) -> laravel::Result<()> {
