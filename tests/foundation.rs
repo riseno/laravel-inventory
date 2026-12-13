@@ -5,6 +5,7 @@ mod common;
 
 use common::{Cart, cart, cluster, error, variant};
 use laravel::db::{self, Json, col, values};
+use laravel::time::Timestamp;
 use laravel_inventory::Inbox;
 use laravel_inventory::prelude::*;
 
@@ -305,19 +306,28 @@ async fn holds_know_their_owner() {
             let variant = variant().await;
             let level = StockLevel::create().variant_id(variant.id).await.unwrap();
             let (mine, theirs) = (cart().await, cart().await);
-            let hold = |owner: &Cart, status| {
-                Hold::create()
-                    .variant_id(variant.id)
-                    .stock_level_id(level.id)
-                    .owner_type("carts")
-                    .owner_id(i64::try_from(owner.id).unwrap())
-                    .quantity(1)
-                    .status(status)
-                    .expires_at(laravel::time::Timestamp::now())
+            let hold = async |owner: &Cart, status: HoldStatus, quantity: i64| {
+                let id = db::table("inventory_holds")
+                    .insert_get_id(
+                        values! {
+                            variant_id: variant.id,
+                            stock_level_id: level.id,
+                            owner_type: "carts",
+                            owner_id: i64::try_from(owner.id).unwrap(),
+                            quantity: quantity,
+                            status: status,
+                            expires_at: Timestamp::now(),
+                            created_at: Timestamp::now(),
+                            updated_at: Timestamp::now(),
+                        },
+                        "id",
+                    )
+                    .await?;
+                Ok::<_, laravel::Error>(Hold::find(id).await?.unwrap())
             };
-            let active = hold(&mine, HoldStatus::Active).await.unwrap();
-            hold(&mine, HoldStatus::Released).await.unwrap();
-            hold(&theirs, HoldStatus::Active).await.unwrap();
+            let mut active = hold(&mine, HoldStatus::Active, 1).await.unwrap();
+            let released = hold(&mine, HoldStatus::Released, 1).await.unwrap();
+            hold(&theirs, HoldStatus::Active, 1).await.unwrap();
 
             let holds = mine.holds().get().await.unwrap();
             assert_eq!(holds.iter().map(|h| h.id).collect::<Vec<_>>(), [active.id]);
@@ -325,8 +335,29 @@ async fn holds_know_their_owner() {
             assert_eq!(owner.map(|cart| cart.id), Some(mine.id));
             assert!(active.counted);
 
-            let refused = hold(&theirs, HoldStatus::Active).quantity(0).await;
+            let refused = hold(&theirs, HoldStatus::Active, 0).await;
             assert!(refused.is_err(), "the check refuses a hold of nothing");
+
+            // Its quantity is in the row's held, so the model makes, changes and deletes none.
+            let made = Hold::create()
+                .variant_id(variant.id)
+                .stock_level_id(level.id)
+                .owner_type("carts")
+                .owner_id(1)
+                .quantity(1)
+                .status(HoldStatus::Active)
+                .expires_at(Timestamp::now())
+                .await;
+            assert!(made.unwrap_err().is_invalid());
+            let raised = active.update().quantity(50).await;
+            assert!(
+                error(&raised.unwrap_err())
+                    .to_string()
+                    .contains("hold again")
+            );
+            assert!(active.clone().delete().await.unwrap_err().is_invalid());
+            assert_eq!(Hold::find(active.id).await.unwrap().unwrap().quantity, 1);
+            released.delete().await.unwrap();
         })
         .await;
 }

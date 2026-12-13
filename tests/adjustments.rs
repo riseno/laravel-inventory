@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{cart, cluster, events, variant};
+use common::{cart, cluster, error, events, variant};
 use laravel::db;
 use laravel_inventory::prelude::*;
 use laravel_inventory::{LowStock, StockAdjusted};
@@ -74,7 +74,7 @@ async fn each_adjustment_logs_a_movement_and_records_stock_adjusted() {
 }
 
 #[tokio::test]
-async fn a_quantity_below_one_or_a_count_below_zero_is_invalid() {
+async fn a_quantity_or_a_key_out_of_range_is_invalid() {
     let cluster = cluster(1).await;
     cluster
         .on(0, async || {
@@ -84,12 +84,26 @@ async fn a_quantity_below_one_or_a_count_below_zero_is_invalid() {
                 Inventory::damage(&variant, -1),
                 Inventory::returned(&variant, 0),
                 Inventory::correct(&variant, -1),
+                Inventory::restock(&variant, 1_000_000_001),
+                Inventory::restock(&variant, i64::MAX),
+                Inventory::correct(&variant, 1_000_000_001),
+                Inventory::restock(&variant, 1).key(""),
+                Inventory::restock(&variant, 1).key("  "),
+                Inventory::restock(&variant, 1).key("k".repeat(129)),
             ] {
                 let invalid = adjustment.await.unwrap_err();
                 assert!(invalid.is_invalid(), "{invalid}");
             }
+            let threshold = Inventory::set(&variant).low_stock_at(1_000_000_001).await;
+            assert!(threshold.unwrap_err().is_invalid());
             assert_eq!(variant.movements().count().await.unwrap(), 0);
             assert!(adjusted().await.is_empty());
+
+            let most = Inventory::restock(&variant, 1_000_000_000)
+                .key("k".repeat(128))
+                .await
+                .unwrap();
+            assert_eq!(most.on_hand_after, 1_000_000_000);
         })
         .await;
 }
@@ -105,6 +119,29 @@ async fn a_key_adjusts_once_with_one_event() {
             assert_eq!(again.id, first.id);
             assert_eq!(variant.stock().await.unwrap().on_hand, 5);
             assert_eq!(adjusted().await.len(), 1);
+
+            let reused = Error::KeyReused { key: "PO-7".into() };
+            for other in [
+                Inventory::restock(&variant, 7).key("PO-7"),
+                Inventory::returned(&variant, 5).key("PO-7"),
+                Inventory::correct(&variant, 5).key("PO-7"),
+            ] {
+                assert_eq!(error(&other.await.unwrap_err()), reused);
+            }
+
+            // A count with the same key is the same count, even once the stock has moved.
+            let counted = Inventory::correct(&variant, 9)
+                .key("count-1")
+                .await
+                .unwrap();
+            Inventory::damage(&variant, 1).await.unwrap();
+            let recount = Inventory::correct(&variant, 9)
+                .key("count-1")
+                .await
+                .unwrap();
+            assert_eq!(recount.id, counted.id);
+            assert_eq!(variant.stock().await.unwrap().on_hand, 8);
+            assert_eq!(adjusted().await.len(), 3);
         })
         .await;
 }

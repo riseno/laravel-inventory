@@ -122,6 +122,9 @@ let mug = Product::make("Mug").price(Money::of("9.00", "USD")?).sku("MUG").stock
 - More than 2048 variants is `TooManyVariants`, before anything is written. Add a value to a
   product that exists with `shirt.add_value("Size", "XL").await?`, which makes the new variants,
   priced as the first, with none on hand.
+- What the tables can't take is `Invalid` before anything is written: more than 12 options, a
+  title, handle, option name, value or variant title over 255 characters, a SKU over 64, a price,
+  weight or dimension below 0, and `.stock(..)` or `.low_stock_at(..)` over 1,000,000,000.
 - `.tracked(false)` for stock that never runs out, `.allow_backorder(true)` to sell past zero,
   `.low_stock_at(5)` for [`LowStock`](#low-stock-events).
 
@@ -172,7 +175,8 @@ let lines = cart.holds().get().await?;                    // the cart's active h
   take the last one: one gets `NotEnoughStock { available, requested }`. `available` counts what
   the owner holds already, as what it could hold.
 - `NotForSale` when the variant or its product isn't `Active`. A variant that isn't tracked never
-  runs out, and its holds change no stock.
+  runs out, and its holds change no stock; holding again once it's tracked takes the stock.
+- A hold is of 1 to 1,000,000,000, for 1 second to 30 days: anything else is `Invalid`.
 - `cart.holds()` lists `Active` holds, including any past their time that the sweep hasn't reached.
 
 ## Move holds to an order and commit at payment
@@ -201,14 +205,14 @@ match Inventory::commit(&order).await {
 - `transfer` adds the cart's quantity to any hold the order has of the same variant. When the
   holds' `counted` flags differ (a variant's tracking changed between them), the merge writes one
   `Hold` movement for the difference, so `held` always equals what the active counted holds keep.
-- **A `Hold` value outlives a transfer.** A moved hold keeps its id, so the cart's old value, held
-  in a variable, releases the *order's* hold if you call `release()` on it. Read the holds again
-  after a transfer (`order.holds().get()`), or use what `transfer` returned.
+- A moved hold keeps its id, and the order owns it: the cart's old `Hold` value, read before the
+  transfer, is refused with `HoldMoved` by `release()` and `commit()`, and the order's hold stays.
+  Use what `transfer` returned, or read the holds again (`order.holds().get()`).
 - `commit` refuses a hold past its time with `HoldExpired` and sells none: the customer's hold
   ran out, so hold again, then commit. Stock leaves the shelf at payment; shipping is another
   package's.
 - `hold.commit()` and `hold.release()` do one hold. A hold that isn't `Active` is
-  `HoldNotActive { status }`.
+  `HoldNotActive { status }`, and one moved since it was read `HoldMoved`.
 
 ## Release, and the sweep
 
@@ -230,6 +234,8 @@ let expired = Inventory::sweep().await?;                  // what `inventory:swe
   servers whose clocks disagree still agree on what has expired.
 - A hold past its time is expired whether or not the sweep has run: a new hold of the owner's, or
   a `transfer`, expires it first, and `commit` refuses it.
+- A stock row whose holds can't expire, such as one whose `held` was edited by hand, is logged at
+  `error` with its `stock_level_id` and skipped, so the rest still expire.
 
 ## Adjust stock
 
@@ -248,7 +254,9 @@ Inventory::set(&variant).allow_backorder(true).low_stock_at(5).await?;   // awai
 - Each change is a `Movement`: a reason, the change, and the totals after it. The log is
   append-only: a movement can't be changed or deleted, so a mistake is a correcting adjustment.
 - `.key(..)` makes it once: a second adjustment with the same key on the variant returns the first
-  movement and records no event, so a webhook delivered twice restocks once.
+  movement and records no event, so a webhook delivered twice restocks once. One with another
+  reason or quantity is `KeyReused`. A key has 1 to 128 characters.
+- A quantity or count is at most 1,000,000,000, as is `low_stock_at`.
 - An adjustment that would leave less on hand than is held is `BelowHeld`, unless backorders are
   allowed. `correct` to the count it has already still logs a movement of 0: the stocktake is the
   record.
@@ -329,6 +337,11 @@ let found = acme.execute(|| Variant::find_by_sku("MUG")).await?;
 - Products and variants get the current organization's id when they're made; outside any
   organization it's 0, as without the feature, so turning it on needs no migration.
 - `find_by_handle`, `find_by_sku` and `Product::active()` look only in the current organization.
+  `Product::find(id)`, `Variant::find(id)` and `Product::query()` aren't filtered, so an id from a
+  request may be another organization's.
+- When an organization is current, a hold, an adjustment, `Inventory::set` or `add_value` on
+  another's variant or product is refused with `NotInOrganization` (a 404), and nothing changes.
+  With none current, as in a console command, they work on any.
 - Stock, holds and movements follow their variant: they're not filtered themselves.
 - A queued job runs in no organization unless its `middleware()` is laravel-organization's
   `InOrganization`.
@@ -337,8 +350,10 @@ let found = acme.execute(|| Variant::find_by_sku("MUG")).await?;
 
 These are the defaults the package chose. Most can be set; none is a promise you can't change.
 
-- **A hold lasts 15 minutes** unless `.expires_in(..)` says, or `INVENTORY_HOLD_MINUTES`. Under a
-  minute fails at boot.
+- **A hold lasts 15 minutes** unless `.expires_in(..)` says, or `INVENTORY_HOLD_MINUTES`, and at
+  most 30 days. Under a minute or over 30 days fails at boot.
+- **A quantity is at most 1,000,000,000** in one hold, adjustment, count or opening stock, so a
+  stock row's sums can't overflow.
 - **Stock leaves the shelf at payment**: `commit` drops on hand and held together. Shipping is
   another package's.
 - **Weights and sizes are whole grams and millimetres**, so they add up exactly. Convert them for
@@ -353,8 +368,9 @@ These are the defaults the package chose. Most can be set; none is a promise you
 - **A variant's `status` is `Draft` until `.active()`**, and it's on sale only when its product is
   `Active` too.
 - **Refusals answer HTTP 409** (a conflict with the stock or catalogue as it is) **or 422** (an
-  argument), and a wrong setting 500. A JSON request gets `{"message", "error", ..}`, with the
-  plain `message` for a customer; see [Errors](docs/api.md#errors).
+  argument), another organization's variant 404, and a wrong setting 500. A JSON request gets
+  `{"message", "error", ..}`, with the plain `message` for a customer; see
+  [Errors](docs/api.md#errors).
 - **Deleting a variant deletes its stock rows, holds and movements.** Archive it to keep its
   history.
 
@@ -370,8 +386,14 @@ These are the defaults the package chose. Most can be set; none is a promise you
 - Bundles, digital goods and categories aren't in this version.
 - `make` writes about seven statements per variant, in one transaction: a product with 2048
   variants takes a while.
-- A hold's `Hold` value is a snapshot: re-read it after a `transfer`, a sweep or another server's
-  change.
+- A hold's `Hold` value is a snapshot: its fields don't follow a sweep or another server's change,
+  though `release()` and `commit()` read the hold as it is.
+- **The package doesn't authorize.** Your app decides who may hold, adjust or commit: find a
+  customer's holds with `cart.holds()` rather than `Hold::find(id)` from a request, check a variant
+  id from a request is one they may buy, and rate-limit holds, as a hold keeps stock from everyone
+  else for its time.
+- The catalogue's checks run in `make` and `add_value`. A model `update()` of a product or variant
+  is checked by the tables only.
 
 ## Many servers at once
 

@@ -162,11 +162,19 @@ async fn only_a_variant_on_sale_is_held() {
             assert_eq!(StockLevel::query().count().await.unwrap(), 0);
 
             let variant = on_sale(5).await;
+            Inventory::set(&variant)
+                .allow_backorder(true)
+                .await
+                .unwrap();
             for hold in [
                 Inventory::hold(&variant, 0).for_(&cart),
+                Inventory::hold(&variant, 1_000_000_001).for_(&cart),
                 Inventory::hold(&variant, 1)
                     .for_(&cart)
                     .expires_in(std::time::Duration::from_millis(500)),
+                Inventory::hold(&variant, 1)
+                    .for_(&cart)
+                    .expires_in(std::time::Duration::from_secs(31 * 24 * 60 * 60)),
             ] {
                 assert!(hold.await.unwrap_err().is_invalid());
             }
@@ -192,6 +200,53 @@ async fn a_variant_that_isnt_tracked_never_runs_out() {
             assert_eq!(released[0].status, HoldStatus::Released);
             assert_eq!(moved(&variant).await, []);
             assert_eq!(events("StockReleased").await, 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_hold_made_untracked_counts_once_tracked() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let variant = on_sale(1).await;
+            track(&variant, false).await;
+            let (mine, theirs) = (cart().await, cart().await);
+            Inventory::hold(&variant, 1).for_(&mine).await.unwrap();
+            track(&variant, true).await;
+
+            let refused = Inventory::hold(&variant, 100)
+                .for_(&mine)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error(&refused),
+                Error::NotEnoughStock {
+                    variant_id: variant.id,
+                    available: 1,
+                    requested: 100,
+                }
+            );
+            let hold = Inventory::hold(&variant, 1).for_(&mine).await.unwrap();
+            assert!(hold.counted);
+            assert_eq!(stock(&variant).await, (1, 1));
+            let other = Inventory::hold(&variant, 1).for_(&theirs).await;
+            assert!(other.unwrap_err().is_not_enough_stock());
+
+            track(&variant, false).await;
+            let hold = Inventory::hold(&variant, 5).for_(&mine).await.unwrap();
+            assert!(!hold.counted);
+            assert_eq!(
+                stock(&variant).await,
+                (1, 0),
+                "it gave back what it counted"
+            );
+            assert_eq!(
+                moved(&variant).await,
+                [(MovementReason::Hold, 0, 1), (MovementReason::Hold, 0, -1)]
+            );
+            Inventory::release(&mine).await.unwrap();
+            assert_eq!(stock(&variant).await, (1, 0));
         })
         .await;
 }
@@ -281,6 +336,56 @@ async fn a_hold_whose_time_is_up_refuses_to_commit_and_expires_once() {
 }
 
 #[tokio::test]
+async fn a_sweep_skips_a_stock_row_it_cant_expire_and_carries_on() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            // A hold of 5 on a row that holds none, as a write around the package leaves it.
+            let broken = on_sale(10).await;
+            let level = StockLevel::query()
+                .filter(StockLevel::variant_id.eq(broken.id))
+                .first()
+                .await
+                .unwrap()
+                .unwrap();
+            let stuck = db::table("inventory_holds")
+                .insert_get_id(
+                    values! {
+                        variant_id: broken.id,
+                        stock_level_id: level.id,
+                        owner_type: "carts",
+                        owner_id: i64::try_from(cart().await.id).unwrap(),
+                        quantity: 5,
+                        status: HoldStatus::Active,
+                        expires_at: Timestamp::now() - 24.hours(),
+                        created_at: Timestamp::now(),
+                        updated_at: Timestamp::now(),
+                    },
+                    "id",
+                )
+                .await
+                .unwrap();
+            let variant = on_sale(10).await;
+            let late = Inventory::hold(&variant, 2)
+                .for_(&cart().await)
+                .await
+                .unwrap();
+            run_out(&[late.id]).await;
+
+            assert_eq!(Inventory::sweep().await.unwrap(), 1);
+            assert_eq!(stock(&variant).await, (10, 0));
+            let stuck = Hold::find(stuck).await.unwrap().unwrap();
+            assert_eq!(
+                stuck.status,
+                HoldStatus::Active,
+                "left for the log's reader"
+            );
+            assert_eq!(stock(&broken).await, (10, 0));
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn a_transfer_moves_the_holds_and_adds_to_the_ones_there() {
     let cluster = cluster(1).await;
     cluster
@@ -332,6 +437,26 @@ async fn a_transfer_moves_the_holds_and_adds_to_the_ones_there() {
                     .unwrap_err()
                     .is_invalid()
             );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_hold_read_before_a_transfer_is_the_new_owners_to_change() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let variant = on_sale(10).await;
+            let (cart, order) = (cart().await, cart().await);
+            let stale = Inventory::hold(&variant, 2).for_(&cart).await.unwrap();
+            Inventory::transfer(&cart, &order).await.unwrap();
+
+            let moved_away = Error::HoldMoved { hold_id: stale.id };
+            assert_eq!(error(&stale.release().await.unwrap_err()), moved_away);
+            assert_eq!(error(&stale.commit().await.unwrap_err()), moved_away);
+            assert_eq!(stock(&variant).await, (10, 2), "the order keeps it");
+            assert_eq!(Inventory::commit(&order).await.unwrap().len(), 1);
+            assert_eq!(stock(&variant).await, (8, 0));
         })
         .await;
 }
@@ -390,6 +515,46 @@ async fn servers_racing_for_the_last_ones_never_oversell() {
             assert_eq!(Hold::query().count().await.unwrap(), 5);
         })
         .await;
+}
+
+#[tokio::test]
+async fn a_stale_release_racing_a_transfer_never_takes_the_new_owners_hold() {
+    let cluster = cluster(2).await;
+    for _ in 0..5 {
+        let (variant, cart, order, stale) = cluster
+            .on(0, async || {
+                let variant = on_sale(10).await;
+                let (cart, order) = (cart().await, cart().await);
+                let stale = Inventory::hold(&variant, 2).for_(&cart).await.unwrap();
+                (variant, cart, order, stale)
+            })
+            .await;
+        let got = cluster
+            .race(2, |i| {
+                let (cart, order, stale) = (cart.clone(), order.clone(), stale.clone());
+                Box::pin(async move {
+                    let done = if i == 0 {
+                        Inventory::transfer(&cart, &order)
+                            .await
+                            .map(|holds| holds.len())
+                    } else {
+                        stale.release().await.map(|_| 0)
+                    };
+                    done.map_err(|e| error(&e))
+                })
+            })
+            .await;
+        let after = cluster
+            .on(1, async || {
+                (stock(&variant).await, order.holds().count().await.unwrap())
+            })
+            .await;
+        match got.as_slice() {
+            [Ok(1), Err(Error::HoldMoved { .. })] => assert_eq!(after, ((10, 2), 1)),
+            [Ok(0), Ok(0)] => assert_eq!(after, ((10, 0), 0)),
+            _ => panic!("transfer and release: {got:?}"),
+        }
+    }
 }
 
 #[tokio::test]

@@ -65,20 +65,28 @@ not tracked or backorders are allowed), and `stock.in_stock()` when `available >
 
 A product has at most 2048 variants, and `make` writes about seven statements per variant.
 
+`make` and `add_value` refuse with `Invalid`, before anything is written: more than 12 options; a
+title, handle, option name, value or variant title (its values joined by ` / `) over 255
+characters; a SKU over 64; a price, `compare_at`, weight or dimension below 0; and a `stock` or
+`low_stock_at` over 1,000,000,000. A model `update()` of a product or variant isn't checked.
+
+`Product::find`, `Variant::find` and `query()` aren't scoped to the organization: see
+[Organizations](#organizations).
+
 ## Holds
 
 | Item | Does |
 | --- | --- |
-| `Inventory::hold(&variant, n)` | A `PendingHold`. Await it for the `Hold`. |
+| `Inventory::hold(&variant, n)` | A `PendingHold`, of 1 to 1,000,000,000. Await it for the `Hold`. |
 | `.for_(&owner)` | The owner, any `HoldsStock` model. Required. |
-| `.expires_in(span)` | How long. Default `hold_for` (15 minutes). The time is the database's clock. |
+| `.expires_in(span)` | How long, from 1 second to 30 days. Default `hold_for` (15 minutes). The time is the database's clock. |
 | `Inventory::release(&owner)` | Releases all the owner's active holds. Returns the `Vec<Hold>`. |
 | `Inventory::commit(&owner)` | Sells all the owner's active holds: `on_hand` and `held` both drop. All or none. Returns the `Vec<Hold>`. |
 | `Inventory::transfer(&from, &to)` | A `PendingTransfer`. Moves the active holds of `from` to `to`, merging the same variant by adding quantities. Await it for the `Vec<Hold>`. |
-| `.expires_in(span)` | The new time for the moved holds. |
-| `Inventory::sweep()` | Expires the holds past their time. Returns how many (`u64`). |
-| `hold.release()` | Releases one hold. |
-| `hold.commit()` | Sells one hold. |
+| `.expires_in(span)` | The new time for the moved holds, from 1 second to 30 days. |
+| `Inventory::sweep()` | Expires the holds past their time. Returns how many (`u64`). A stock row it can't expire is logged at `error` with its `stock_level_id` and skipped. |
+| `hold.release()` | Releases one hold. `HoldMoved` when a `transfer` moved it since it was read. |
+| `hold.commit()` | Sells one hold. `HoldMoved` when a `transfer` moved it since it was read. |
 | `hold.owner::<M>()` | `Option<M>`, the owner. |
 
 A hold **sets** what the owner keeps of a variant, rather than adding to it, and starts the time
@@ -87,14 +95,17 @@ again.
 A hold past its time is `Expired` before the sweep runs: `hold` and `transfer` expire it first,
 and `commit` refuses it with `HoldExpired`.
 
-**`Hold` values outlive a transfer.** A moved hold keeps its id, so the cart's old `Hold` value
-releases the *order's* hold. Re-read the holds (`order.holds()`) after `transfer`.
+**A moved hold is the new owner's.** It keeps its id, and the cart's old `Hold` value is refused
+with `HoldMoved` by `release()` and `commit()`, leaving the order's hold as it is. Use what
+`transfer` returned, or re-read the holds (`order.holds()`).
 
 **Merges.** When `transfer` merges a cart's hold into one the order has, the cart's hold is marked
 `Released` with no movement. If the two holds' `counted` flags differ, it writes one `Hold`
 movement of `(to.counted - from.counted) * from.quantity`.
 
-An untracked variant never runs out: its holds are `counted: false` and change no stock.
+An untracked variant never runs out: its holds are `counted: false` and change no stock. Holding
+again sets `counted` from the stock row's `tracked` as it is then, taking or giving back the
+difference.
 
 ## Adjustments
 
@@ -106,13 +117,14 @@ An untracked variant never runs out: its holds are `counted: false` and change n
 | `Inventory::returned(&variant, n)` | Adds `n` on hand (`Return`). |
 | `.because(note)` | The movement's note. |
 | `.reference(&model)` | The model the movement came from, an order or a purchase order. |
-| `.key(key)` | Makes it once per variant: a second call with the key returns the first `Movement`, with no event. |
+| `.key(key)` | Makes it once per variant: a second call with the key returns the first `Movement`, with no event. Another reason or quantity with the key is `KeyReused`. 1 to 128 characters. |
 | `Inventory::set(&variant)` | A `PendingSettings`. Await it for the `Stock`. |
 | `.tracked(bool)`, `.allow_backorder(bool)` | The settings. |
-| `.low_stock_at(n)` | `5` or `None`. |
+| `.low_stock_at(n)` | `5` or `None`, at most 1,000,000,000. |
 
-Each adjustment awaits to its `Movement`. One that would leave on hand under held is `BelowHeld`,
-unless backorders are allowed. `set` writes no movement and records no event.
+Each adjustment awaits to its `Movement`. A quantity or count is 1 (0 for `correct`) to
+1,000,000,000. One that would leave on hand under held is `BelowHeld`, unless backorders are
+allowed. `set` writes no movement and records no event.
 
 ## Models
 
@@ -132,8 +144,8 @@ unless backorders are allowed. `set` writes no movement and records no event.
 | `HoldStatus` | `Active`, `Released`, `Expired`, `Committed` |
 | `MovementReason` | `Hold`, `Release`, `Expire`, `Commit`, `Restock`, `Correct`, `Damage`, `Return` |
 
-A `StockLevel` refuses a change to `on_hand` or `held` through the model, and a `Movement` refuses
-any change or delete. **Mass updates skip the hooks**: `StockLevel::query().update(..)` and
+A `StockLevel` refuses a change to `on_hand` or `held` through the model, a `Hold` refuses a
+create or change and the delete of an `Active` one, and a `Movement` refuses any change or delete. **Mass updates skip the hooks**: `StockLevel::query().update(..)` and
 `db::table(..)` change stock without a movement or an event. The table's CHECK still refuses an
 oversell. Deleting a variant deletes its stock rows, holds and movements: archive it instead.
 
@@ -164,9 +176,13 @@ event, and is how a listener marked `#[listener(queued)]` survives a second deli
 
 With the `organization` feature, `organization_id` is the current organization's id when a product
 or variant is made (0 outside one). `Product::find_by_handle`, `Product::active` and
-`Variant::find_by_sku` look only in the current one. Handles and SKUs are unique per organization.
-Stock rows, holds and movements follow their variant. Use `organization.execute(|| ..)` outside a
-request.
+`Variant::find_by_sku` look only in the current one; `Product::find`, `Variant::find` and
+`query()` don't. Handles and SKUs are unique per organization. Stock rows, holds and movements
+follow their variant. Use `organization.execute(|| ..)` outside a request.
+
+When an organization is current, `Inventory::hold`, the adjustments, `Inventory::set` and
+`product.add_value` refuse another organization's variant or product with `NotInOrganization`
+(404). With none current, they take any.
 
 ## Testing your app
 
@@ -190,13 +206,16 @@ gets `{"message": .., "error": code, ..fields}`.
 | --- | --- | --- | --- |
 | `NotEnoughStock` (`not_enough_stock`) | `variant_id`, `available`, `requested` | 409 | Tell the customer, offer `available`. |
 | `NotForSale` (`not_for_sale`) | `variant_id` | 409 | Remove the line: the variant or its product isn't `Active`. |
-| `HoldNotActive` (`hold_not_active`) | `hold_id`, `status` | 409 | The hold ended: hold again. Re-read holds after a `transfer`. |
+| `NotInOrganization` (`not_in_organization`) | `product_id` | 404 | The variant or product is another organization's: load the current one's. |
+| `HoldNotActive` (`hold_not_active`) | `hold_id`, `status` | 409 | The hold ended: hold again. |
 | `HoldExpired` (`hold_expired`) | `hold_id` | 409 | Hold again, then commit. |
+| `HoldMoved` (`hold_moved`) | `hold_id` | 409 | A `transfer` moved it since it was read: re-read the new owner's holds. |
 | `BelowHeld` (`below_held`) | `variant_id`, `held`, `on_hand` | 409 | Release holds first, or allow backorders. |
+| `KeyReused` (`key_reused`) | `key` | 409 | The key made another adjustment: give each its own key. |
 | `HandleTaken` (`handle_taken`) | `handle` | 409 | Pick another handle. |
 | `SkuTaken` (`sku_taken`) | `sku` | 409 | Pick another SKU prefix. |
 | `TooManyVariants` (`too_many_variants`) | `variants`, `most` (2048) | 422 | Fewer options or values. |
-| `Invalid` (`invalid`) | `message` | 422 | Fix the argument: a zero quantity, a missing price, an unknown option. |
+| `Invalid` (`invalid`) | `message` | 422 | Fix the argument: a zero quantity, one over 1,000,000,000, a missing price, an unknown option. |
 | `Config` (`config`) | `setting`, `message` | 500 | Fix the setting. |
 | `Money` (`money`) | laravel-currency's | 422 | A price the currency can't hold. |
 
@@ -204,7 +223,7 @@ gets `{"message": .., "error": code, ..fields}`.
 
 | Setting | Env | Default | Does |
 | --- | --- | --- | --- |
-| `InventoryConfig::hold_for` | `INVENTORY_HOLD_MINUTES` | 15 | How long a hold lasts when it doesn't say. Under a minute fails at boot (`Config`). |
+| `InventoryConfig::hold_for` | `INVENTORY_HOLD_MINUTES` | 15 | How long a hold lasts when it doesn't say. Under a minute or over 30 days (43200) fails at boot (`Config`). |
 
 | Table | Holds | Constraints |
 | --- | --- | --- |

@@ -1,10 +1,10 @@
 use laravel::db::{self, col};
-use laravel::model::model;
+use laravel::model::{Changes, Draft, Hooks, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::HoldsStock;
+use crate::{Error, HoldsStock};
 
 /// Where a hold stands. Only an `Active` hold keeps stock, and it leaves `Active` once.
 ///
@@ -40,7 +40,7 @@ pub enum HoldStatus {
 /// }
 /// # Ok(()) }
 /// ```
-#[model(table = "inventory_holds")]
+#[model(table = "inventory_holds", hooks)]
 #[non_exhaustive]
 pub struct Hold {
     pub id: i64,
@@ -63,6 +63,36 @@ pub struct Hold {
     pub active_key: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+/// A hold's quantity is in its stock row's `held`, so only `Inventory` makes and changes one:
+/// the model refuses to, and to delete one that's active.
+impl Hooks for Hold {
+    async fn creating(_draft: &mut Draft<Self>) -> laravel::Result<()> {
+        Err(Error::invalid(
+            "A hold is made by Inventory::hold(&variant, quantity).for_(&owner), which takes its stock",
+        )
+        .into())
+    }
+
+    async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
+        Err(Error::invalid(format!(
+            "Hold {} changes through Inventory: hold again to set its quantity, or use hold.release(), hold.commit() or Inventory::transfer(..)",
+            self.id
+        ))
+        .into())
+    }
+
+    async fn deleting(&self) -> laravel::Result<()> {
+        if self.status == HoldStatus::Active {
+            return Err(Error::invalid(format!(
+                "Hold {} is active, so its stock is still held: release it with hold.release() first",
+                self.id
+            ))
+            .into());
+        }
+        Ok(())
+    }
 }
 
 impl Hold {

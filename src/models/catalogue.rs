@@ -10,9 +10,9 @@ use laravel::str::Str;
 use laravel_currency::{Money, Prices};
 
 use crate::events::outbox;
-use crate::integrations::organization::current_organization;
+use crate::integrations::organization::{self, current_organization};
 use crate::stock::change::{self, Change, Outcome};
-use crate::stock::{clock, latest};
+use crate::stock::{self, clock, latest};
 use crate::{
     Error, MovementReason, OptionValue, Product, ProductOption, ProductStatus, StockAdjusted,
     StockLevel, Variant,
@@ -26,6 +26,13 @@ const ATTEMPTS: u32 = 5;
 
 /// The longest SKU the variants table takes.
 const LONGEST_SKU: usize = 64;
+
+/// The longest title, handle, option name or value the tables take.
+const LONGEST_NAME: usize = 255;
+
+/// The most options a product can have: a variant's signature, its value ids joined by commas,
+/// fits the table with 12.
+const MOST_OPTIONS: usize = 12;
 
 impl Product {
     /// Start a product titled `title`. Give it a price, then its options in order; `save()` or
@@ -151,9 +158,12 @@ impl Product {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when the product has no option named `option`, or the option has the
-    /// value already; [`Error::TooManyVariants`] when it would make more than 2048;
-    /// [`Error::SkuTaken`] when another variant has a new variant's SKU.
+    /// [`Error::Invalid`] when the product has no option named `option`, the option has the
+    /// value already, or the value is over 255 characters or makes a variant title or SKU
+    /// longer than the table takes; [`Error::TooManyVariants`] when it would make more than
+    /// 2048; [`Error::SkuTaken`] when another variant has a new variant's SKU;
+    /// [`Error::NotInOrganization`] when an organization is current and the product is
+    /// another's.
     pub async fn add_value(
         &self,
         option: &str,
@@ -163,6 +173,8 @@ impl Product {
         if value.trim().is_empty() {
             return Err(Error::invalid(format!("Give {option} a value that isn't blank.")).into());
         }
+        fits("The value", &value)?;
+        organization::check(self.organization_id, self.id)?;
         db::transaction_with_attempts(ATTEMPTS, async |_| {
             // Lock the product first, so two servers adding values at once each see the other's
             // and make every mix.
@@ -511,8 +523,10 @@ impl PendingProduct {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when it has no price, an option has no values or repeats one, two
-    /// options share a name, or the stock or `low_stock_at` is below 0;
+    /// [`Error::Invalid`] when it has no price, a price, weight or dimension is below 0, an
+    /// option has no values or repeats one, two options share a name, it has more than 12
+    /// options, the stock or `low_stock_at` is below 0 or over 1,000,000,000, or a title,
+    /// handle, option name or value is over 255 characters, or a SKU over 64;
     /// [`Error::TooManyVariants`] when the options make more than 2048 variants;
     /// [`Error::HandleTaken`] and [`Error::SkuTaken`] when another product in the organization
     /// has the handle, or another variant a SKU. Nothing is written when it fails.
@@ -533,6 +547,7 @@ impl PendingProduct {
             ))
             .into());
         }
+        fits("The handle", &handle)?;
         let organization = current_organization();
         if Product::query()
             .filter(Product::organization_id.eq(organization) & Product::handle.eq(handle.as_str()))
@@ -551,13 +566,6 @@ impl PendingProduct {
                 .into_iter()
                 .map(|mix| sku(prefix, mix.into_iter().copied()))
                 .collect();
-            if let Some(long) = skus.iter().find(|sku| sku.chars().count() > LONGEST_SKU) {
-                return Err(Error::invalid(format!(
-                    "The SKU {long} is longer than {LONGEST_SKU} characters: \
-                     give the product a shorter .sku(..)."
-                ))
-                .into());
-            }
             let taken = Variant::query()
                 .filter(Variant::organization_id.eq(organization) & Variant::sku.is_in(skus))
                 .first()
@@ -624,6 +632,7 @@ impl PendingProduct {
 
     /// Refuse what can't be written, before anything is.
     fn check(&self) -> laravel::Result<()> {
+        fits("The title", &self.title)?;
         if self.stock < 0 {
             return Err(Error::invalid(format!(
                 "Stock can't be below 0, and {} is: give .stock(..) 0 or more.",
@@ -631,9 +640,44 @@ impl PendingProduct {
             ))
             .into());
         }
+        stock::at_most("The stock", self.stock)?;
         if let Some(available) = self.low_stock_at.filter(|available| *available < 0) {
             return Err(Error::invalid(format!(
                 "low_stock_at can't be below 0, and {available} is: give it 0 or more."
+            ))
+            .into());
+        }
+        if let Some(available) = self.low_stock_at {
+            stock::at_most("low_stock_at", available)?;
+        }
+        let prices = self.price.iter().chain(&self.compare_at);
+        if let Some(price) = prices
+            .flat_map(Prices::all)
+            .find(|price| price.is_negative())
+        {
+            return Err(Error::invalid(format!(
+                "A price can't be below 0, and {price} is: give .price(..) and .compare_at(..) 0 or more."
+            ))
+            .into());
+        }
+        let (length, width, height) = self.dimensions_mm.unwrap_or_default();
+        if self
+            .weight_grams
+            .unwrap_or_default()
+            .min(length)
+            .min(width)
+            .min(height)
+            < 0
+        {
+            return Err(Error::invalid(
+                "A weight or dimension can't be below 0: give .weight_grams(..) and .dimensions_mm(..) 0 or more.",
+            )
+            .into());
+        }
+        if self.options.len() > MOST_OPTIONS {
+            return Err(Error::invalid(format!(
+                "A product can have at most {MOST_OPTIONS} options, and this has {}: give it fewer.",
+                self.options.len()
             ))
             .into());
         }
@@ -641,6 +685,7 @@ impl PendingProduct {
             if name.trim().is_empty() {
                 return Err(Error::invalid("Give each option a name that isn't blank.").into());
             }
+            fits("An option's name", name)?;
             if self.options[..i]
                 .iter()
                 .any(|(earlier, _)| same(earlier, name))
@@ -662,6 +707,7 @@ impl PendingProduct {
                         Error::invalid(format!("Give {name} values that aren't blank.")).into(),
                     );
                 }
+                fits("A value", value)?;
                 if values[..j].iter().any(|earlier| same(earlier, value)) {
                     return Err(Error::invalid(format!(
                         "{name} has the value {value} twice: give each value once."
@@ -710,15 +756,24 @@ async fn write(
     for (offset, mix) in (0..).zip(mixes) {
         let names: Vec<&str> = mix.iter().map(|value| value.value.as_str()).collect();
         let sku = prefix.map(|prefix| sku(prefix, names.iter().copied()));
+        if let Some(long) = sku.as_ref().filter(|sku| sku.chars().count() > LONGEST_SKU) {
+            return Err(Error::invalid(format!(
+                "The SKU {long} is longer than {LONGEST_SKU} characters: \
+                 give the product a shorter .sku(..)."
+            ))
+            .into());
+        }
+        let title = if names.is_empty() {
+            product.title.clone()
+        } else {
+            names.join(" / ")
+        };
+        fits("The variant title, its values joined by \" / \",", &title)?;
         let variant = Variant::create()
             .organization_id(product.organization_id)
             .product_id(product.id)
             .sku(sku.clone())
-            .title(if names.is_empty() {
-                product.title.clone()
-            } else {
-                names.join(" / ")
-            })
+            .title(title)
             .signature(signature(mix.iter().map(|value| value.id)))
             .position(position + offset)
             .price(shape.price.clone())
@@ -853,6 +908,17 @@ fn at_most(counts: impl IntoIterator<Item = usize>) -> laravel::Result<()> {
             variants,
             most: MOST_VARIANTS,
         }
+        .into());
+    }
+    Ok(())
+}
+
+/// Refuse `name`, which `what` names, when it's longer than the tables take.
+fn fits(what: &str, name: &str) -> laravel::Result<()> {
+    if name.chars().count() > LONGEST_NAME {
+        return Err(Error::invalid(format!(
+            "{what} is longer than {LONGEST_NAME} characters: give a shorter one."
+        ))
         .into());
     }
     Ok(())

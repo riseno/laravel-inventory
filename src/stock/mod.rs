@@ -3,6 +3,8 @@
 
 use laravel::db::{self, Builder, Driver};
 
+use crate::Error;
+
 mod adjust;
 pub(crate) mod change;
 pub(crate) mod clock;
@@ -26,6 +28,20 @@ pub use hold::*;
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Inventory;
+
+/// The most one hold, adjustment, count or opening stock can be, and the highest `low_stock_at`:
+/// far enough under a `bigint`'s limit that a stock row's sums can't overflow it.
+pub(crate) const MOST: i64 = 1_000_000_000;
+
+/// [`Error::Invalid`] when `quantity`, which `what` names, is over [`MOST`].
+pub(crate) fn at_most(what: &str, quantity: i64) -> Result<(), Error> {
+    if quantity > MOST {
+        return Err(Error::invalid(format!(
+            "{what} is {quantity}, over the 1,000,000,000 a call can take, so nothing changed: give 1,000,000,000 or fewer"
+        )));
+    }
+    Ok(())
+}
 
 /// The query, reading what's committed: MySQL's plain read would see the transaction's snapshot,
 /// which a transaction that read before it locked the stock row took too early.

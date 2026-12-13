@@ -234,6 +234,62 @@ async fn products_that_cant_be_written_say_what_to_fix() {
                     "low_stock_at",
                 ),
                 (Product::make("!!!").price(usd("9.00")), ".handle(..)"),
+                (
+                    Product::make("x".repeat(256)).price(usd("9.00")),
+                    "The title is longer than 255",
+                ),
+                (
+                    Product::make("Mug")
+                        .price(usd("9.00"))
+                        .handle("h".repeat(256)),
+                    "The handle is longer than 255",
+                ),
+                (
+                    Product::make("Mug")
+                        .price(usd("9.00"))
+                        .option("Size", ["x".repeat(256)]),
+                    "A value is longer than 255",
+                ),
+                (
+                    Product::make("Mug")
+                        .price(usd("9.00"))
+                        .option("Size", ["s".repeat(200)])
+                        .option("Colour", ["c".repeat(200)]),
+                    "The variant title",
+                ),
+                (
+                    (0..13).fold(Product::make("Mug").price(usd("9.00")), |mug, i| {
+                        mug.option(format!("Option {i}"), ["One"])
+                    }),
+                    "at most 12 options",
+                ),
+                (Product::make("Mug").price(usd("-1.00")), "A price"),
+                (
+                    Product::make("Mug")
+                        .price(usd("9.00"))
+                        .compare_at(usd("-1.00")),
+                    "A price",
+                ),
+                (
+                    Product::make("Mug").price(usd("9.00")).weight_grams(-1),
+                    ".weight_grams(..)",
+                ),
+                (
+                    Product::make("Mug")
+                        .price(usd("9.00"))
+                        .dimensions_mm(1, 1, -1),
+                    ".dimensions_mm(..)",
+                ),
+                (
+                    Product::make("Mug").price(usd("9.00")).stock(1_000_000_001),
+                    "1,000,000,000",
+                ),
+                (
+                    Product::make("Mug")
+                        .price(usd("9.00"))
+                        .low_stock_at(1_000_000_001),
+                    "1,000,000,000",
+                ),
             ];
             for (pending, fix) in refusals {
                 let refused = error(&pending.await.unwrap_err());
@@ -390,6 +446,8 @@ async fn adding_a_value_makes_its_mixes() {
             assert!(error(&unknown).to_string().contains("Size, Colour"));
             let again = shirt.add_value("Size", "xl").await.unwrap_err();
             assert!(matches!(error(&again), Error::Invalid { .. }));
+            let long = shirt.add_value("Size", "x".repeat(256)).await.unwrap_err();
+            assert!(error(&long).to_string().contains("longer than 255"));
             assert_eq!(variants(&shirt).await.len(), 12, "nothing was written");
         })
         .await;
@@ -488,18 +546,19 @@ async fn servers_adding_values_at_once_make_every_mix() {
 }
 
 #[cfg(feature = "organization")]
+fn organization(id: i64, slug: &str) -> laravel_organization::Organization {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "owner_id": 1, "name": slug, "slug": slug, "personal": false,
+        "settings": {}, "deleted_at": null, "suspended_at": null,
+        "created_at": "2026-12-13T09:00:00Z", "updated_at": "2026-12-13T09:00:00Z",
+    }))
+    .unwrap()
+}
+
+#[cfg(feature = "organization")]
 #[tokio::test]
 async fn each_organization_has_a_catalogue_of_its_own() {
     use laravel_organization::Organization;
-
-    fn organization(id: i64, slug: &str) -> Organization {
-        serde_json::from_value(serde_json::json!({
-            "id": id, "owner_id": 1, "name": slug, "slug": slug, "personal": false,
-            "settings": {}, "deleted_at": null, "suspended_at": null,
-            "created_at": "2026-12-13T09:00:00Z", "updated_at": "2026-12-13T09:00:00Z",
-        }))
-        .unwrap()
-    }
 
     let cluster = cluster(1).await;
     cluster
@@ -529,6 +588,52 @@ async fn each_organization_has_a_catalogue_of_its_own() {
             }
             Organization::forget_current();
             assert!(Product::find_by_handle("mug").await.unwrap().is_none());
+        })
+        .await;
+}
+
+#[cfg(feature = "organization")]
+#[tokio::test]
+async fn another_organizations_stock_cant_be_changed() {
+    use laravel_organization::Organization;
+
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            organization(1, "acme").make_current();
+            let mug = Product::make("Mug")
+                .price(usd("9.00"))
+                .option("Colour", ["Red"])
+                .stock(5)
+                .active()
+                .await
+                .unwrap();
+
+            organization(2, "globex").make_current();
+            // Variant::find isn't scoped, as an id from a request may be another's.
+            let theirs = Variant::find(variants(&mug).await[0].id)
+                .await
+                .unwrap()
+                .unwrap();
+            let cart = common::cart().await;
+            let not_found = Error::NotInOrganization { product_id: mug.id };
+            let refusals = [
+                Inventory::hold(&theirs, 1).for_(&cart).await.map(drop),
+                Inventory::restock(&theirs, 100).await.map(drop),
+                Inventory::set(&theirs).tracked(false).await.map(drop),
+                mug.add_value("Colour", "Blue").await.map(drop),
+            ];
+            for refused in refusals {
+                assert_eq!(error(&refused.unwrap_err()), not_found);
+            }
+            let stock = theirs.stock().await.unwrap();
+            assert_eq!((stock.on_hand, stock.held, stock.tracked), (5, 0, true));
+            assert_eq!(variants(&mug).await.len(), 1);
+
+            // A job that works across organizations has none current.
+            Organization::forget_current();
+            Inventory::restock(&theirs, 1).await.unwrap();
+            assert_eq!(theirs.stock().await.unwrap().on_hand, 6);
         })
         .await;
 }

@@ -10,7 +10,8 @@ use crate::models::HoldStatus;
 ///
 /// The package's async calls return a `laravel::Error` that carries it. Returned from a handler
 /// with `?`, a conflict with the stock or the catalogue as it is (too few left, a SKU taken)
-/// answers `409`, an argument that's wrong `422`, and a setting that's wrong `500`. A request
+/// answers `409`, another organization's variant `404`, an argument that's wrong `422`, and a
+/// setting that's wrong `500`. A request
 /// that expects JSON gets `{"message": .., "error": .., ..}`: the plain message, the code, and
 /// the refusal's fields, such as `available` and `requested`, and the developer's message is
 /// logged at `debug`. [`InventoryError`] checks which it is, and [`Error::from_laravel`] gets it
@@ -50,6 +51,27 @@ pub enum Error {
     #[status(409)]
     NotForSale { variant_id: i64 },
 
+    /// An organization is current, and the product or variant is another's: as far as this
+    /// organization knows, it doesn't exist. Nothing changed.
+    ///
+    /// ```no_run
+    /// use laravel_inventory::prelude::*;
+    ///
+    /// # async fn example(id: i64, cart: impl HoldsStock) -> laravel::Result<()> {
+    /// // Variant::find isn't scoped, so a variant id from a request may be another organization's.
+    /// let variant = Variant::find(id).await?.ok_or_else(|| laravel::Error::msg("no variant"))?;
+    /// match Inventory::hold(&variant, 1).for_(&cart).await {
+    ///     Err(error) if error.is_not_in_organization() => { /* answer 404 */ }
+    ///     result => { result?; }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    #[error(
+        "Product {product_id} is another organization's, so nothing changed: load the current one's, such as with Variant::find_by_sku(..) or Product::find_by_handle(..), or call this with no organization current"
+    )]
+    #[status(404)]
+    NotInOrganization { product_id: i64 },
+
     /// The hold was released, expired or committed already. Nothing changed.
     #[error(
         "Hold {hold_id} is {status:?} already, so nothing changed: only an Active hold can be released or committed, so hold again with Inventory::hold(..)"
@@ -64,6 +86,26 @@ pub enum Error {
     #[status(409)]
     HoldExpired { hold_id: i64 },
 
+    /// The hold was moved to another owner by [`Inventory::transfer`](crate::Inventory::transfer)
+    /// after this value of it was read, such as a cart's to its order at checkout: it's the
+    /// other owner's to release or commit now. Nothing changed.
+    ///
+    /// ```no_run
+    /// use laravel_inventory::prelude::*;
+    ///
+    /// # async fn example(hold: Hold) -> laravel::Result<()> {
+    /// match hold.release().await {
+    ///     Err(error) if error.is_hold_moved() => { /* the cart checked out: the order keeps it */ }
+    ///     result => { result?; }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    #[error(
+        "Hold {hold_id} was moved to another owner by Inventory::transfer(..) after it was read, so nothing changed: read the owner's holds again with owner.holds()"
+    )]
+    #[status(409)]
+    HoldMoved { hold_id: i64 },
+
     /// An adjustment would leave less on hand than the holds keep. Nothing changed.
     #[error(
         "Variant {variant_id} has {held} held, and this would leave {on_hand} on hand, so nothing changed: release holds first, or allow backorders with Inventory::set(&variant).allow_backorder(true)"
@@ -74,6 +116,24 @@ pub enum Error {
         held: i64,
         on_hand: i64,
     },
+
+    /// An adjustment of the variant with this key was made already, with another reason or
+    /// quantity. Nothing changed: the same adjustment again returns the first's movement.
+    ///
+    /// ```no_run
+    /// use laravel_inventory::prelude::*;
+    ///
+    /// # async fn example(variant: Variant) -> laravel::Result<()> {
+    /// Inventory::restock(&variant, 24).key("PO-1042").await?;
+    /// let reused = Inventory::restock(&variant, 30).key("PO-1042").await.unwrap_err();
+    /// assert!(reused.is_key_reused());
+    /// # Ok(()) }
+    /// ```
+    #[error(
+        "The key `{key}` made another adjustment of this variant, with another reason or quantity, so nothing changed: give each adjustment its own key"
+    )]
+    #[status(409)]
+    KeyReused { key: String },
 
     /// Another product in the organization has the handle.
     #[error(
@@ -150,12 +210,17 @@ impl Error {
             } if *available > 0 => format!("Only {available} left, and this needs {requested}."),
             Self::NotEnoughStock { .. } => "This is out of stock.".to_owned(),
             Self::NotForSale { .. } => "This isn't for sale.".to_owned(),
+            Self::NotInOrganization { .. } => "This doesn't exist.".to_owned(),
             Self::HoldNotActive { .. } | Self::HoldExpired { .. } => {
                 "This is no longer kept for you; add it again.".to_owned()
+            }
+            Self::HoldMoved { .. } => {
+                "This moved to another cart or order, so it can't change here.".to_owned()
             }
             Self::BelowHeld { held, .. } => {
                 format!("{held} of these are kept for customers, so there can't be fewer on hand.")
             }
+            Self::KeyReused { .. } => "That was done already, with other details.".to_owned(),
             Self::HandleTaken { handle } => format!("Another product has the handle {handle}."),
             Self::SkuTaken { sku } => format!("Another variant has the SKU {sku}."),
             Self::TooManyVariants { most, .. } => {
@@ -260,9 +325,12 @@ macro_rules! checks {
 checks! {
     is_not_enough_stock => NotEnoughStock,
     is_not_for_sale => NotForSale,
+    is_not_in_organization => NotInOrganization,
     is_hold_not_active => HoldNotActive,
     is_hold_expired => HoldExpired,
+    is_hold_moved => HoldMoved,
     is_below_held => BelowHeld,
+    is_key_reused => KeyReused,
     is_handle_taken => HandleTaken,
     is_sku_taken => SkuTaken,
     is_too_many_variants => TooManyVariants,
@@ -311,6 +379,16 @@ mod tests {
         assert_eq!(
             invalid["message"], "That isn't something inventory can do.",
             "the developer's message stays in the log"
+        );
+
+        assert_eq!(
+            Error::NotInOrganization { product_id: 4 }.body(),
+            json!({ "message": "This doesn't exist.", "error": "not_in_organization", "product_id": 4 })
+        );
+        assert_eq!(Error::HoldMoved { hold_id: 3 }.code(), "hold_moved");
+        assert_eq!(
+            Error::KeyReused { key: "PO-1".into() }.body()["key"],
+            "PO-1"
         );
 
         let money = Error::Money(laravel_currency::Error::Overflow).body();

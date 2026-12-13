@@ -8,12 +8,16 @@ use laravel::db::{self, Values, col};
 use laravel::model::Model;
 
 use crate::events::outbox;
+use crate::integrations::organization;
 use crate::models::owner::Owner;
 use crate::stock::change::{self, Change, Outcome};
-use crate::stock::{Inventory, clock, latest};
+use crate::stock::{Inventory, at_most, clock, latest};
 use crate::{Error, Movement, MovementReason, OwnerKey, Stock, StockAdjusted, StockLevel, Variant};
 
 const ATTEMPTS: u32 = 5;
+
+/// The longest idempotency key the movements table takes.
+const LONGEST_KEY: usize = 128;
 
 impl Inventory {
     /// Add `quantity` to the variant's on hand, from a delivery.
@@ -85,7 +89,7 @@ impl Inventory {
     /// ```
     pub fn set(variant: &Variant) -> PendingSettings {
         PendingSettings {
-            variant: variant.id,
+            variant: variant.clone(),
             tracked: None,
             allow_backorder: None,
             low_stock_at: None,
@@ -110,13 +114,16 @@ impl Inventory {
 ///
 /// # Errors
 ///
-/// Fails with [`Error::Invalid`] for a quantity below 1 (a count below 0 for `correct`), and
-/// with [`Error::BelowHeld`] when it would leave less on hand than is held and the variant
-/// doesn't allow backorders. Nothing changes then.
+/// Fails with [`Error::Invalid`] for a quantity below 1 (a count below 0 for `correct`) or over
+/// 1,000,000,000, or a key that's blank or over 128 characters; with [`Error::BelowHeld`] when
+/// it would leave less on hand than is held and the variant doesn't allow backorders; with
+/// [`Error::KeyReused`] when the key made an adjustment with another reason or quantity; and
+/// with [`Error::NotInOrganization`] when an organization is current and the variant is
+/// another's. Nothing changes then.
 #[derive(Clone, Debug)]
 #[must_use = "an adjustment does nothing until it's awaited"]
 pub struct PendingAdjustment {
-    variant: i64,
+    variant: Variant,
     reason: MovementReason,
     /// The quantity, or for `correct` the count.
     quantity: i64,
@@ -126,9 +133,9 @@ pub struct PendingAdjustment {
 }
 
 impl PendingAdjustment {
-    const fn new(variant: &Variant, reason: MovementReason, quantity: i64) -> Self {
+    fn new(variant: &Variant, reason: MovementReason, quantity: i64) -> Self {
         Self {
-            variant: variant.id,
+            variant: variant.clone(),
             reason,
             quantity,
             note: None,
@@ -164,7 +171,8 @@ impl PendingAdjustment {
 
     /// Make it once only: a second adjustment of the variant with `key`, from a webhook delivered
     /// twice or another server, changes nothing, records no event, and returns the first's
-    /// movement.
+    /// movement. One with another reason or quantity is refused with [`Error::KeyReused`]. A key
+    /// has 1 to 128 characters.
     ///
     /// ```no_run
     /// # async fn example(variant: laravel_inventory::Variant) -> laravel::Result<()> {
@@ -193,7 +201,17 @@ impl PendingAdjustment {
             ))
             .into());
         }
-        let level = change::prepare(self.variant).await?;
+        at_most("The adjustment's quantity", self.quantity)?;
+        if let Some(key) = &self.key
+            && (key.trim().is_empty() || key.chars().count() > LONGEST_KEY)
+        {
+            return Err(Error::invalid(format!(
+                "The key `{key}` is blank or over {LONGEST_KEY} characters, so nothing changed: give .key(..) 1 to {LONGEST_KEY}, such as \"PO-1042\""
+            ))
+            .into());
+        }
+        organization::check(self.variant.organization_id, self.variant.product_id)?;
+        let level = change::prepare(self.variant.id).await?;
         db::transaction_with_attempts(ATTEMPTS, async |_| {
             change::lock(&[level]).await?;
             let on_hand = match self.reason {
@@ -204,7 +222,7 @@ impl PendingAdjustment {
             let mut adjustment = Change::new(self.reason, on_hand, 0);
             adjustment.note = self.note;
             adjustment.reference = self.reference;
-            adjustment.key = self.key;
+            adjustment.key = self.key.clone();
             match change::apply(level, adjustment).await? {
                 Outcome::Moved(movement) => {
                     outbox::record(&StockAdjusted {
@@ -218,7 +236,22 @@ impl PendingAdjustment {
                     .await?;
                     Ok(movement)
                 }
-                Outcome::Repeated(movement) => Ok(movement),
+                Outcome::Repeated(movement) => {
+                    // A count compares what it counted: the change to it depends on when.
+                    let same = movement.reason == self.reason
+                        && if correct {
+                            movement.on_hand_after == self.quantity
+                        } else {
+                            movement.on_hand_change == on_hand
+                        };
+                    if !same {
+                        return Err(Error::KeyReused {
+                            key: self.key.clone().unwrap_or_default(),
+                        }
+                        .into());
+                    }
+                    Ok(movement)
+                }
                 Outcome::Refused(row) => Err(Error::BelowHeld {
                     variant_id: row.variant_id,
                     held: row.held,
@@ -254,12 +287,14 @@ impl IntoFuture for PendingAdjustment {
 ///
 /// # Errors
 ///
-/// Fails with [`Error::Invalid`] for a `low_stock_at` below 0, and with [`Error::BelowHeld`]
-/// when `allow_backorder(false)` finds more held than on hand. Nothing changes then.
+/// Fails with [`Error::Invalid`] for a `low_stock_at` below 0 or over 1,000,000,000, with
+/// [`Error::BelowHeld`] when `allow_backorder(false)` finds more held than on hand, and with
+/// [`Error::NotInOrganization`] when an organization is current and the variant is another's.
+/// Nothing changes then.
 #[derive(Clone, Debug)]
 #[must_use = "settings change nothing until they're awaited"]
 pub struct PendingSettings {
-    variant: i64,
+    variant: Variant,
     tracked: Option<bool>,
     allow_backorder: Option<bool>,
     low_stock_at: Option<Option<i64>>,
@@ -313,7 +348,11 @@ impl PendingSettings {
             ))
             .into());
         }
-        let level = change::prepare(self.variant).await?;
+        if let Some(Some(threshold)) = self.low_stock_at {
+            at_most("low_stock_at", threshold)?;
+        }
+        organization::check(self.variant.organization_id, self.variant.product_id)?;
+        let level = change::prepare(self.variant.id).await?;
         db::transaction_with_attempts(ATTEMPTS, async |_| {
             let set = self.tracked.is_some()
                 || self.allow_backorder.is_some()

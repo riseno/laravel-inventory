@@ -9,9 +9,11 @@ use laravel::db::{self, col, values};
 use laravel::time::ExactDuration;
 
 use crate::events::outbox;
+use crate::integrations::organization;
 use crate::models::owner::Owner;
 use crate::stock::change::{self, Change, Outcome};
-use crate::stock::{Inventory, InventoryConfig, clock, latest};
+use crate::stock::config::LONGEST_HOLD;
+use crate::stock::{Inventory, InventoryConfig, at_most, clock, latest};
 use crate::{
     Error, Hold, HoldStatus, HoldsStock, MovementReason, StockCommitted, StockHeld, StockLevel,
     StockReleased, Variant,
@@ -37,9 +39,11 @@ impl Inventory {
     ///
     /// # Errors
     ///
-    /// Awaited, [`Error::NotEnoughStock`] when the variant has too few available, and
-    /// [`Error::NotForSale`] when it or its product isn't `Active`: nothing was held.
-    /// [`Error::Invalid`] for a quantity below 1 or a time under a second.
+    /// Awaited, [`Error::NotEnoughStock`] when the variant has too few available,
+    /// [`Error::NotForSale`] when it or its product isn't `Active`, and
+    /// [`Error::NotInOrganization`] when an organization is current and the variant is
+    /// another's: nothing was held. [`Error::Invalid`] for a quantity below 1 or over
+    /// 1,000,000,000, or a time under a second or over 30 days.
     pub fn hold(variant: &Variant, quantity: i64) -> HoldRequest {
         HoldRequest {
             variant: variant.clone(),
@@ -102,7 +106,7 @@ impl Inventory {
     ///
     /// Awaited, [`Error::HoldExpired`] when one of `from`'s holds ran out of time, and nothing
     /// moved: hold again, then transfer. [`Error::Invalid`] when `from` and `to` are one owner,
-    /// or for a time under a second.
+    /// or for a time under a second or over 30 days.
     pub fn transfer<M: HoldsStock, N: HoldsStock>(from: &M, to: &N) -> PendingTransfer {
         PendingTransfer {
             holds: from.holds(),
@@ -114,7 +118,8 @@ impl Inventory {
 
     /// Expire the holds whose time is up, giving their stock back: what `inventory:sweep` runs
     /// every minute. Safe on every server at once: each hold expires once. Returns how many
-    /// expired.
+    /// expired. A stock row whose holds it can't expire, such as one whose `held` was edited by
+    /// hand, is logged at `error` and skipped, so the rest still expire.
     ///
     /// ```no_run
     /// use laravel_inventory::Inventory;
@@ -128,19 +133,23 @@ impl Inventory {
     ///
     /// The database's, when it can't be reached.
     pub async fn sweep() -> laravel::Result<u64> {
-        let mut expired = 0;
+        let (mut expired, mut after) = (0, 0);
         loop {
             let levels: Vec<i64> = db::table(HOLDS)
                 .distinct()
                 .filter(col("status").eq(HoldStatus::Active))
                 .filter(col("expires_at").le(clock::now()?))
+                .filter(col("stock_level_id").gt(after))
                 .order_by("stock_level_id")
                 .limit(BATCH)
                 .pluck("stock_level_id")
                 .await?;
-            let mut batch = 0;
+            let Some(&last) = levels.last() else {
+                return Ok(expired);
+            };
+            after = last;
             for level in levels {
-                batch += db::transaction_with_attempts(ATTEMPTS, async move |tx| {
+                let swept = db::transaction_with_attempts(ATTEMPTS, async move |tx| {
                     // SQLite has no rows to skip, and a read before the first write would leave
                     // that write refused once another sweep writes: it takes the one write lock.
                     if tx.driver() == db::Driver::Sqlite {
@@ -169,12 +178,16 @@ impl Inventory {
                     }
                     Ok(expired)
                 })
-                .await?;
+                .await;
+                match swept {
+                    Ok(swept) => expired += swept,
+                    Err(error) => tracing::error!(
+                        stock_level_id = level,
+                        %error,
+                        "The inventory sweep couldn't expire a stock row's holds, and skipped it"
+                    ),
+                }
             }
-            if batch == 0 {
-                return Ok(expired);
-            }
-            expired += batch;
         }
     }
 }
@@ -190,7 +203,9 @@ impl Hold {
     ///
     /// # Errors
     ///
-    /// [`Error::HoldNotActive`] when it was released, expired or committed already.
+    /// [`Error::HoldNotActive`] when it was released, expired or committed already, and
+    /// [`Error::HoldMoved`] when [`Inventory::transfer`] moved it to another owner since this
+    /// value was read.
     pub async fn release(&self) -> laravel::Result<Self> {
         self.finish(HoldStatus::Released).await
     }
@@ -206,16 +221,27 @@ impl Hold {
     /// # Errors
     ///
     /// [`Error::HoldExpired`] when its time ran out: hold again, then commit.
-    /// [`Error::HoldNotActive`] when it was released, expired or committed already.
+    /// [`Error::HoldNotActive`] when it was released, expired or committed already, and
+    /// [`Error::HoldMoved`] when [`Inventory::transfer`] moved it to another owner since this
+    /// value was read.
     pub async fn commit(&self) -> laravel::Result<Self> {
         self.finish(HoldStatus::Committed).await
     }
 
     async fn finish(&self, status: HoldStatus) -> laravel::Result<Self> {
         let (id, level) = (self.id, self.stock_level_id);
+        let owner = Owner {
+            kind: self.owner_type.clone(),
+            id: self.owner_id,
+        };
         db::transaction_with_attempts(ATTEMPTS, async move |_| {
             change::lock(&[level]).await?;
-            if !end(&find(id).await?, status).await? {
+            // A transfer keeps the hold's id, so a value read before it names the old owner.
+            let hold = find(id).await?;
+            if hold.owner_type != owner.kind || hold.owner_id != owner.id {
+                return Err(Error::HoldMoved { hold_id: id }.into());
+            }
+            if !end(&hold, status).await? {
                 return Err(refusal(id).await?);
             }
             find(id).await
@@ -284,7 +310,9 @@ impl PendingHold {
             ))
             .into());
         }
+        at_most("Inventory::hold(&variant, quantity)", quantity)?;
         let seconds = seconds(self.expires_in)?;
+        organization::check(self.variant.organization_id, self.variant.product_id)?;
         let variant = self.variant.id;
         if !self.variant.on_sale().await? {
             return Err(Error::NotForSale {
@@ -301,13 +329,16 @@ impl PendingHold {
                 .await?
                 .ok_or_else(|| laravel::Error::msg(format!("stock row {level} doesn't exist")))?;
             let key = active_key(&owner, level);
-            let (id, kept, counted) = match active(&key).await? {
+            // `kept` is what the owner's hold has in `held` now; the row's `tracked` says what
+            // it keeps from here, so a hold made while untracked starts counting once tracked.
+            let (id, kept) = match active(&key).await? {
                 Some(hold) if !end(&hold, HoldStatus::Expired).await? => {
                     let updated = db::table(HOLDS)
                         .filter(col("id").eq(hold.id))
                         .filter(col("status").eq(HoldStatus::Active))
                         .update(values! {
                             quantity: quantity,
+                            counted: row.tracked,
                             expires_at: clock::later(seconds)?,
                             updated_at: clock::now()?,
                         })
@@ -315,7 +346,7 @@ impl PendingHold {
                     if updated == 0 {
                         return Err(refusal(hold.id).await?);
                     }
-                    (hold.id, hold.quantity, hold.counted)
+                    (hold.id, if hold.counted { hold.quantity } else { 0 })
                 }
                 _ => {
                     let id = db::table(HOLDS)
@@ -336,10 +367,11 @@ impl PendingHold {
                             "id",
                         )
                         .await?;
-                    (id, 0, row.tracked)
+                    (id, 0)
                 }
             };
-            if counted && let Some(row) = take(level, id, &owner, quantity - kept).await? {
+            let keeps = if row.tracked { quantity } else { 0 };
+            if let Some(row) = take(level, id, &owner, keeps - kept).await? {
                 return Err(Error::NotEnoughStock {
                     variant_id: variant,
                     available: row.on_hand - row.held + kept,
@@ -654,6 +686,12 @@ fn seconds(expires_in: Option<ExactDuration>) -> laravel::Result<i64> {
     if seconds < 1 {
         return Err(Error::invalid(format!(
             "a hold that lasts {duration} runs out at once: give it a second or more, such as .expires_in(15.minutes())"
+        ))
+        .into());
+    }
+    if seconds > LONGEST_HOLD {
+        return Err(Error::invalid(format!(
+            "a hold that lasts {duration} keeps the stock from everyone else for longer than the 30 days a hold can: give it 30 days or less, such as .expires_in(60.minutes())"
         ))
         .into());
     }
