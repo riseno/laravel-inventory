@@ -1,0 +1,37 @@
+[package]
+name = "laravel-inventory"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Products, options, variants and stock for Laravel Rust: holds that never oversell across servers and expire by the database clock, adjustments in an append-only movement log, and stock events through an outbox."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-inventory"
+homepage = "https://packages.atomesh.io/packages/laravel-inventory"
+keywords = ["laravel", "inventory", "stock", "ecommerce", "variants"]
+categories = ["web-programming", "database"]
+exclude = [".env", "*.sqlite*"]
+# Pass 1: no release until the owner approves one.
+publish = false
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["organization", "laravel/database-sqlite"]
+
+[features]
+default = []
+# Each laravel-organization `Organization` has a catalogue of its own: its own handles and SKUs.
+organization = ["dep:laravel-organization"]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+laravel-currency = "0.1"
+laravel-organization = { version = "0.2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
