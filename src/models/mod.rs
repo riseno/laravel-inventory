@@ -17,5 +17,4 @@ pub use product::{Product, ProductStatus};
 pub use stock_level::{Stock, StockLevel};
 pub use variant::Variant;
 
-#[allow(unused_imports, reason = "step 3 fills it")]
 pub use catalogue::*;

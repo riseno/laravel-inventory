@@ -32,7 +32,6 @@ pub use events::{
     Inbox, InventoryEvent, LowStock, Outbox, StockAdjusted, StockCommitted, StockHeld,
     StockReleased,
 };
-#[allow(unused_imports, reason = "step 3 fills it")]
 pub use models::*;
 pub use service_provider::InventoryServiceProvider;
 #[allow(unused_imports, reason = "steps 2 and 4 fill it")]
