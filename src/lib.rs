@@ -1,16 +1,4 @@
-//! Products, options, variants and stock for Laravel Rust apps: holds that never oversell across
-//! servers and expire by the database clock, adjustments in an append-only movement log, and
-//! stock events through an outbox.
-//!
-//! ```no_run
-//! use laravel_inventory::prelude::*;
-//!
-//! # async fn example(variant: Variant, cart: impl HoldsStock) -> laravel::Result<()> {
-//! if variant.stock().await?.can_hold(2) {
-//!     Inventory::hold(&variant, 2).for_(&cart).expires_in(30.minutes()).await?;
-//! }
-//! # Ok(()) }
-//! ```
+#![doc = include_str!("../README.md")]
 
 mod console;
 mod error;

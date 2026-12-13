@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    # Tags run the same checks through release.yml.
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Each test binary links all of Laravel, for several feature sets. With debug info they fill the
+  # runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      # laravel-rust-database 0.3.0 builds only with a driver, so every build names one. The
+      # default features are none, so the no-default run checks the library alone, without the
+      # dev-dependencies, and its tests would repeat the default ones.
+      - run: cargo clippy --all-targets --features laravel/database-sqlite -- -D warnings
+      - run: cargo clippy --all-targets --all-features --features laravel/database-sqlite -- -D warnings
+      - run: cargo clippy --lib --no-default-features --features laravel/database-sqlite -- -D warnings
+      - run: cargo test --features laravel/database-sqlite
+      - run: cargo test --all-features --features laravel/database-sqlite
+      - run: cargo doc --no-deps --all-features --features laravel/database-sqlite
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # Stock, holds and the movement log are the database's, and servers write them at once, so the
+  # suite runs on PostgreSQL and MySQL too. Each test creates a database of its own, which the user
+  # needs permission to do.
+  databases:
+    name: tests on ${{ matrix.database }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: postgres
+            image: postgres:16
+            url: postgres://postgres:password@127.0.0.1:5432/inventory
+            options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+          - database: mysql
+            image: mysql:8.4
+            url: mysql://root:password@127.0.0.1:3306/inventory
+            options: --health-cmd "mysqladmin ping -h 127.0.0.1 -ppassword" --health-interval 5s --health-timeout 5s --health-retries 30
+    services:
+      database:
+        image: ${{ matrix.image }}
+        # Each image reads its own variables and ignores the other's.
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: inventory
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: inventory
+        ports:
+          - 5432:5432
+          - 3306:3306
+        options: ${{ matrix.options }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.database }}
+      - run: cargo test --all-features --features laravel/database-${{ matrix.database }} --lib --tests
+        env:
+          TEST_DATABASE_URL: ${{ matrix.url }}
