@@ -189,6 +189,18 @@ pub async fn cart() -> Cart {
     Cart::create().await.unwrap()
 }
 
+/// The outbox's events named `name`.
+pub async fn events<E: serde::de::DeserializeOwned>(name: &str) -> Vec<E> {
+    db::table("inventory_outbox")
+        .filter(db::col("name").eq(name))
+        .pluck::<String>("payload")
+        .await
+        .unwrap()
+        .iter()
+        .map(|payload| serde_json::from_str(payload).unwrap())
+        .collect()
+}
+
 /// The package's error inside a `laravel::Error`, or a panic naming the error that isn't one.
 pub fn error(error: &laravel::Error) -> Error {
     Error::from_laravel(error)

@@ -3,25 +3,14 @@
 
 mod common;
 
-use common::{cart, cluster, variant};
-use laravel::db::{self, col};
+use common::{cart, cluster, events, variant};
+use laravel::db;
 use laravel_inventory::prelude::*;
 use laravel_inventory::{LowStock, StockAdjusted};
 
 /// The `StockAdjusted` events in the outbox.
 async fn adjusted() -> Vec<StockAdjusted> {
     events("StockAdjusted").await
-}
-
-async fn events<E: serde::de::DeserializeOwned>(name: &str) -> Vec<E> {
-    db::table("inventory_outbox")
-        .filter(col("name").eq(name))
-        .pluck::<String>("payload")
-        .await
-        .unwrap()
-        .iter()
-        .map(|payload| serde_json::from_str(payload).unwrap())
-        .collect()
 }
 
 #[tokio::test]

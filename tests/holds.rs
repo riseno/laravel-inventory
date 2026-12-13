@@ -354,6 +354,7 @@ async fn a_merged_hold_gives_back_what_it_keeps() {
                 (10, 5),
                 "the order's hold counts all 5"
             );
+            laravel_inventory::testing::assert_moved(&variant, MovementReason::Hold, 2).await;
             Inventory::release(&order).await.unwrap();
             assert_eq!(stock(&variant).await, (10, 0));
         })
