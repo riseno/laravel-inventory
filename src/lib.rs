@@ -35,7 +35,6 @@ pub use events::{
 #[allow(unused_imports, reason = "step 3 fills it")]
 pub use models::*;
 pub use service_provider::InventoryServiceProvider;
-#[allow(unused_imports, reason = "steps 2 and 4 fill it")]
 pub use stock::*;
 
 /// What most code needs: `use laravel_inventory::prelude::*;`, with laravel-currency's `Money`,

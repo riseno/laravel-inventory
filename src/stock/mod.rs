@@ -4,13 +4,11 @@
 use laravel::db::{self, Builder, Driver};
 
 mod adjust;
-#[allow(dead_code, reason = "steps 2 and 4 call the engine")]
 pub(crate) mod change;
 pub(crate) mod clock;
 pub(crate) mod config;
 mod hold;
 
-#[allow(unused_imports, reason = "step 4 fills it")]
 pub use adjust::*;
 pub use config::InventoryConfig;
 #[allow(unused_imports, reason = "step 2 fills it")]
