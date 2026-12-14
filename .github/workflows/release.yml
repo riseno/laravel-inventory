@@ -30,9 +30,6 @@ jobs:
     needs: version
     uses: ./.github/workflows/ci.yml
 
-  # Cargo.toml says `publish = false` until the owner approves a release: remove it before the
-  # tag, or `cargo publish` below refuses.
-  #
   # crates.io trusts this workflow (Trusted Publishing), so the job gets a short-lived token
   # instead of a stored secret.
   publish:

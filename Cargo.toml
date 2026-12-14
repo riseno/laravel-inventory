@@ -11,8 +11,6 @@ homepage = "https://packages.atomesh.io/packages/laravel-inventory"
 keywords = ["laravel", "inventory", "stock", "ecommerce", "variants"]
 categories = ["web-programming", "database"]
 exclude = [".env", "*.sqlite*"]
-# Pass 1: no release until the owner approves one.
-publish = false
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.

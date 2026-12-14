@@ -2,7 +2,11 @@
 
 ## 0.1.0
 
-Not released yet. The release workflow looks for this heading, so it stays `## 0.1.0`.
+2026-12-14
+
+Products, options, variants and stock for Laravel Rust. Holds never oversell across servers and
+expire by the database clock, every stock change is a row in an append-only movement log, and stock
+events go through an outbox.
 
 - Catalogue: `Product::make` with options, generated variants (at most 2048), prices, weights in
   grams, sizes in millimetres, `add_value`, `activate`, `archive` and `draft`, and the lookups by
