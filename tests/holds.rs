@@ -8,6 +8,7 @@ use laravel::db::{self, col, values};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_inventory::prelude::*;
+use laravel_inventory::testing;
 
 /// An active variant with `on_hand` in stock and no movements.
 async fn on_sale(on_hand: i64) -> Variant {
@@ -72,14 +73,6 @@ async fn events(name: &str) -> u64 {
 }
 
 /// Run the holds' time out: the tests can't wait for the clock.
-async fn run_out(holds: &[i64]) {
-    db::table("inventory_holds")
-        .filter(col("id").is_in(holds.to_vec()))
-        .update(values! { expires_at: Timestamp::now() - 24.hours() })
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 async fn a_hold_sets_what_the_owner_keeps() {
     let cluster = cluster(1).await;
@@ -87,11 +80,11 @@ async fn a_hold_sets_what_the_owner_keeps() {
         .on(0, async || {
             let variant = on_sale(10).await;
             let cart = cart().await;
-            let first = Inventory::hold(&variant, 2).for_(&cart).await.unwrap();
+            let first = cart.hold(&variant, 2).await.unwrap();
             assert_eq!((first.quantity, first.status), (2, HoldStatus::Active));
             assert!(first.counted);
-            let again = Inventory::hold(&variant, 3)
-                .for_(&cart)
+            let again = cart
+                .hold(&variant, 3)
                 .expires_in(30.minutes())
                 .await
                 .unwrap();
@@ -106,8 +99,8 @@ async fn a_hold_sets_what_the_owner_keeps() {
             assert_eq!(events("StockHeld").await, 2);
 
             // Once its time is up, holding again expires it and starts a new one.
-            run_out(&[first.id]).await;
-            let new = Inventory::hold(&variant, 1).for_(&cart).await.unwrap();
+            testing::expire(&first).await;
+            let new = cart.hold(&variant, 1).await.unwrap();
             assert_ne!(new.id, first.id);
             assert_eq!(stock(&variant).await, (10, 1));
             let old = Hold::find(first.id).await.unwrap().unwrap();
@@ -124,10 +117,10 @@ async fn a_hold_the_stock_cant_take_changes_nothing() {
         .on(0, async || {
             let variant = on_sale(5).await;
             let (mine, theirs) = (cart().await, cart().await);
-            Inventory::hold(&variant, 3).for_(&mine).await.unwrap();
-            Inventory::hold(&variant, 2).for_(&theirs).await.unwrap();
+            mine.hold(&variant, 3).await.unwrap();
+            theirs.hold(&variant, 2).await.unwrap();
 
-            let refused = Inventory::hold(&variant, 4).for_(&mine).await.unwrap_err();
+            let refused = mine.hold(&variant, 4).await.unwrap_err();
             assert!(refused.is_not_enough_stock());
             assert_eq!(
                 error(&refused),
@@ -152,7 +145,7 @@ async fn only_a_variant_on_sale_is_held() {
         .on(0, async || {
             let cart = cart().await;
             let draft = variant().await;
-            let refused = Inventory::hold(&draft, 1).for_(&cart).await.unwrap_err();
+            let refused = cart.hold(&draft, 1).await.unwrap_err();
             assert_eq!(
                 error(&refused),
                 Error::NotForSale {
@@ -162,23 +155,58 @@ async fn only_a_variant_on_sale_is_held() {
             assert_eq!(StockLevel::query().count().await.unwrap(), 0);
 
             let variant = on_sale(5).await;
-            Inventory::set(&variant)
+            Inventory::settings(&variant)
                 .allow_backorder(true)
                 .await
                 .unwrap();
-            for hold in [
-                Inventory::hold(&variant, 0).for_(&cart),
-                Inventory::hold(&variant, 1_000_000_001).for_(&cart),
-                Inventory::hold(&variant, 1)
-                    .for_(&cart)
-                    .expires_in(std::time::Duration::from_millis(500)),
-                Inventory::hold(&variant, 1)
-                    .for_(&cart)
-                    .expires_in(std::time::Duration::from_secs(31 * 24 * 60 * 60)),
+            for (hold, reason) in [
+                (cart.hold(&variant, 0), "A quantity must be 1 or more."),
+                (
+                    cart.hold(&variant, 1_000_000_001),
+                    "A quantity can't be over 1,000,000,000.",
+                ),
+                (
+                    cart.hold(&variant, 1)
+                        .expires_in(std::time::Duration::from_millis(500)),
+                    "A hold must last at least a second.",
+                ),
+                (
+                    cart.hold(&variant, 1)
+                        .expires_in(std::time::Duration::from_secs(31 * 24 * 60 * 60)),
+                    "A hold can last at most 30 days.",
+                ),
             ] {
-                assert!(hold.await.unwrap_err().is_invalid());
+                let invalid = error(&hold.await.unwrap_err());
+                assert!(matches!(invalid, Error::Invalid { .. }), "{invalid}");
+                assert_eq!(
+                    invalid.message(),
+                    reason,
+                    "a JSON client is told why: {invalid}"
+                );
             }
             assert_eq!(Hold::query().count().await.unwrap(), 0);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_owner_reads_and_releases_the_hold_of_one_variant() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let (shirt, mug) = (on_sale(10).await, on_sale(10).await);
+            let cart = cart().await;
+            assert!(cart.hold_of(&shirt).await.unwrap().is_none());
+            let held = cart.hold(&shirt, 2).await.unwrap();
+            cart.hold(&mug, 1).await.unwrap();
+            let read = cart.hold_of(&shirt).await.unwrap().map(|hold| hold.id);
+            assert_eq!(read, Some(held.id));
+
+            let released = cart.release().only(&shirt).await.unwrap();
+            assert_eq!(released.iter().map(|h| h.id).collect::<Vec<_>>(), [held.id]);
+            assert!(cart.hold_of(&shirt).await.unwrap().is_none());
+            assert!(cart.release().only(&shirt).await.unwrap().is_empty());
+            assert_eq!((stock(&shirt).await, stock(&mug).await), ((10, 0), (10, 1)));
         })
         .await;
 }
@@ -191,12 +219,12 @@ async fn a_variant_that_isnt_tracked_never_runs_out() {
             let variant = on_sale(0).await;
             track(&variant, false).await;
             let cart = cart().await;
-            let hold = Inventory::hold(&variant, 3).for_(&cart).await.unwrap();
+            let hold = cart.hold(&variant, 3).await.unwrap();
             assert!(!hold.counted);
-            Inventory::hold(&variant, 5).for_(&cart).await.unwrap();
+            cart.hold(&variant, 5).await.unwrap();
             assert_eq!(stock(&variant).await, (0, 0));
 
-            let released = Inventory::release(&cart).await.unwrap();
+            let released = cart.release().await.unwrap();
             assert_eq!(released[0].status, HoldStatus::Released);
             assert_eq!(moved(&variant).await, []);
             assert_eq!(events("StockReleased").await, 1);
@@ -212,13 +240,10 @@ async fn a_hold_made_untracked_counts_once_tracked() {
             let variant = on_sale(1).await;
             track(&variant, false).await;
             let (mine, theirs) = (cart().await, cart().await);
-            Inventory::hold(&variant, 1).for_(&mine).await.unwrap();
+            mine.hold(&variant, 1).await.unwrap();
             track(&variant, true).await;
 
-            let refused = Inventory::hold(&variant, 100)
-                .for_(&mine)
-                .await
-                .unwrap_err();
+            let refused = mine.hold(&variant, 100).await.unwrap_err();
             assert_eq!(
                 error(&refused),
                 Error::NotEnoughStock {
@@ -227,14 +252,14 @@ async fn a_hold_made_untracked_counts_once_tracked() {
                     requested: 100,
                 }
             );
-            let hold = Inventory::hold(&variant, 1).for_(&mine).await.unwrap();
+            let hold = mine.hold(&variant, 1).await.unwrap();
             assert!(hold.counted);
             assert_eq!(stock(&variant).await, (1, 1));
-            let other = Inventory::hold(&variant, 1).for_(&theirs).await;
+            let other = theirs.hold(&variant, 1).await;
             assert!(other.unwrap_err().is_not_enough_stock());
 
             track(&variant, false).await;
-            let hold = Inventory::hold(&variant, 5).for_(&mine).await.unwrap();
+            let hold = mine.hold(&variant, 5).await.unwrap();
             assert!(!hold.counted);
             assert_eq!(
                 stock(&variant).await,
@@ -245,7 +270,7 @@ async fn a_hold_made_untracked_counts_once_tracked() {
                 moved(&variant).await,
                 [(MovementReason::Hold, 0, 1), (MovementReason::Hold, 0, -1)]
             );
-            Inventory::release(&mine).await.unwrap();
+            mine.release().await.unwrap();
             assert_eq!(stock(&variant).await, (1, 0));
         })
         .await;
@@ -258,7 +283,7 @@ async fn a_hold_is_released_or_committed_once() {
         .on(0, async || {
             let variant = on_sale(10).await;
             let (cart, order) = (cart().await, cart().await);
-            let hold = Inventory::hold(&variant, 2).for_(&cart).await.unwrap();
+            let hold = cart.hold(&variant, 2).await.unwrap();
             let released = hold.release().await.unwrap();
             assert_eq!(released.status, HoldStatus::Released);
             assert_eq!(released.active_key, None);
@@ -271,12 +296,12 @@ async fn a_hold_is_released_or_committed_once() {
                 }
             );
 
-            Inventory::hold(&variant, 3).for_(&order).await.unwrap();
-            let sold = Inventory::commit(&order).await.unwrap();
+            order.hold(&variant, 3).await.unwrap();
+            let sold = order.commit().await.unwrap();
             assert_eq!((sold.len(), sold[0].status), (1, HoldStatus::Committed));
             assert_eq!(stock(&variant).await, (7, 0));
             assert!(sold[0].commit().await.unwrap_err().is_hold_not_active());
-            assert!(Inventory::commit(&order).await.unwrap().is_empty());
+            assert!(order.commit().await.unwrap().is_empty());
             assert_eq!(
                 moved(&variant).await,
                 [
@@ -304,32 +329,27 @@ async fn a_hold_whose_time_is_up_refuses_to_commit_and_expires_once() {
         .on(0, async || {
             let (shirt, mug) = (on_sale(10).await, on_sale(10).await);
             let cart = cart().await;
-            let late = Inventory::hold(&shirt, 2).for_(&cart).await.unwrap();
-            Inventory::hold(&mug, 1).for_(&cart).await.unwrap();
-            run_out(&[late.id]).await;
+            let late = cart.hold(&shirt, 2).await.unwrap();
+            cart.hold(&mug, 1).await.unwrap();
+            testing::expire(&late).await;
 
             assert_eq!(
                 error(&late.commit().await.unwrap_err()),
                 Error::HoldExpired { hold_id: late.id }
             );
-            assert!(
-                Inventory::commit(&cart)
-                    .await
-                    .unwrap_err()
-                    .is_hold_expired()
-            );
+            assert!(cart.commit().await.unwrap_err().is_hold_expired());
             assert_eq!(stock(&mug).await, (10, 1), "commit sells all or none");
 
-            assert_eq!(Inventory::sweep().await.unwrap(), 1);
             cluster.apps[0]
                 .command("inventory:sweep")
                 .await
-                .assert_successful();
+                .assert_successful()
+                .assert_error_output_contains("Expired 1 hold.");
             assert_eq!(Inventory::sweep().await.unwrap(), 0);
             assert_eq!(stock(&shirt).await, (10, 0));
             assert_eq!(moved(&shirt).await[1], (MovementReason::Expire, 0, -2));
             assert!(late.commit().await.unwrap_err().is_hold_not_active());
-            assert_eq!(Inventory::commit(&cart).await.unwrap().len(), 1);
+            assert_eq!(cart.commit().await.unwrap().len(), 1);
             assert_eq!(stock(&mug).await, (9, 0));
         })
         .await;
@@ -366,11 +386,8 @@ async fn a_sweep_skips_a_stock_row_it_cant_expire_and_carries_on() {
                 .await
                 .unwrap();
             let variant = on_sale(10).await;
-            let late = Inventory::hold(&variant, 2)
-                .for_(&cart().await)
-                .await
-                .unwrap();
-            run_out(&[late.id]).await;
+            let late = cart().await.hold(&variant, 2).await.unwrap();
+            testing::expire(&late).await;
 
             assert_eq!(Inventory::sweep().await.unwrap(), 1);
             assert_eq!(stock(&variant).await, (10, 0));
@@ -392,12 +409,13 @@ async fn a_transfer_moves_the_holds_and_adds_to_the_ones_there() {
         .on(0, async || {
             let (shirt, mug) = (on_sale(10).await, on_sale(10).await);
             let (cart, order) = (cart().await, cart().await);
-            let moving = Inventory::hold(&shirt, 2).for_(&cart).await.unwrap();
-            let merging = Inventory::hold(&mug, 1).for_(&cart).await.unwrap();
-            let there = Inventory::hold(&mug, 3).for_(&order).await.unwrap();
+            let moving = cart.hold(&shirt, 2).await.unwrap();
+            let merging = cart.hold(&mug, 1).await.unwrap();
+            let there = order.hold(&mug, 3).await.unwrap();
             let before = (moved(&shirt).await.len(), moved(&mug).await.len());
 
-            let holds = Inventory::transfer(&cart, &order)
+            let holds = cart
+                .transfer_holds_to(&order)
                 .expires_in(60.minutes())
                 .await
                 .unwrap();
@@ -418,11 +436,11 @@ async fn a_transfer_moves_the_holds_and_adds_to_the_ones_there() {
             assert_eq!(events("StockHeld").await, 5);
             assert_eq!(events("StockReleased").await, 0);
 
-            assert!(Inventory::transfer(&cart, &order).await.unwrap().is_empty());
-            let late = Inventory::hold(&shirt, 1).for_(&cart).await.unwrap();
-            run_out(&[late.id]).await;
+            assert!(cart.transfer_holds_to(&order).await.unwrap().is_empty());
+            let late = cart.hold(&shirt, 1).await.unwrap();
+            testing::expire(&late).await;
             assert!(
-                Inventory::transfer(&cart, &order)
+                cart.transfer_holds_to(&order)
                     .await
                     .unwrap_err()
                     .is_hold_expired()
@@ -432,7 +450,8 @@ async fn a_transfer_moves_the_holds_and_adds_to_the_ones_there() {
                 late.owner_id
             );
             assert!(
-                Inventory::transfer(&order, &order)
+                order
+                    .transfer_holds_to(&order)
                     .await
                     .unwrap_err()
                     .is_invalid()
@@ -448,14 +467,14 @@ async fn a_hold_read_before_a_transfer_is_the_new_owners_to_change() {
         .on(0, async || {
             let variant = on_sale(10).await;
             let (cart, order) = (cart().await, cart().await);
-            let stale = Inventory::hold(&variant, 2).for_(&cart).await.unwrap();
-            Inventory::transfer(&cart, &order).await.unwrap();
+            let stale = cart.hold(&variant, 2).await.unwrap();
+            cart.transfer_holds_to(&order).await.unwrap();
 
             let moved_away = Error::HoldMoved { hold_id: stale.id };
             assert_eq!(error(&stale.release().await.unwrap_err()), moved_away);
             assert_eq!(error(&stale.commit().await.unwrap_err()), moved_away);
             assert_eq!(stock(&variant).await, (10, 2), "the order keeps it");
-            assert_eq!(Inventory::commit(&order).await.unwrap().len(), 1);
+            assert_eq!(order.commit().await.unwrap().len(), 1);
             assert_eq!(stock(&variant).await, (8, 0));
         })
         .await;
@@ -469,18 +488,18 @@ async fn a_merged_hold_gives_back_what_it_keeps() {
             let variant = on_sale(10).await;
             let (cart, order) = (cart().await, cart().await);
             track(&variant, false).await;
-            Inventory::hold(&variant, 2).for_(&cart).await.unwrap();
+            cart.hold(&variant, 2).await.unwrap();
             track(&variant, true).await;
-            Inventory::hold(&variant, 3).for_(&order).await.unwrap();
+            order.hold(&variant, 3).await.unwrap();
 
-            Inventory::transfer(&cart, &order).await.unwrap();
+            cart.transfer_holds_to(&order).await.unwrap();
             assert_eq!(
                 stock(&variant).await,
                 (10, 5),
                 "the order's hold counts all 5"
             );
             laravel_inventory::testing::assert_moved(&variant, MovementReason::Hold, 2).await;
-            Inventory::release(&order).await.unwrap();
+            order.release().await.unwrap();
             assert_eq!(stock(&variant).await, (10, 0));
         })
         .await;
@@ -495,10 +514,7 @@ async fn servers_racing_for_the_last_ones_never_oversell() {
             let variant = variant.clone();
             Box::pin(async move {
                 let cart = cart().await;
-                Inventory::hold(&variant, 1)
-                    .for_(&cart)
-                    .await
-                    .map_err(|e| error(&e))
+                cart.hold(&variant, 1).await.map_err(|e| error(&e))
             })
         })
         .await;
@@ -525,7 +541,7 @@ async fn a_stale_release_racing_a_transfer_never_takes_the_new_owners_hold() {
             .on(0, async || {
                 let variant = on_sale(10).await;
                 let (cart, order) = (cart().await, cart().await);
-                let stale = Inventory::hold(&variant, 2).for_(&cart).await.unwrap();
+                let stale = cart.hold(&variant, 2).await.unwrap();
                 (variant, cart, order, stale)
             })
             .await;
@@ -534,7 +550,7 @@ async fn a_stale_release_racing_a_transfer_never_takes_the_new_owners_hold() {
                 let (cart, order, stale) = (cart.clone(), order.clone(), stale.clone());
                 Box::pin(async move {
                     let done = if i == 0 {
-                        Inventory::transfer(&cart, &order)
+                        cart.transfer_holds_to(&order)
                             .await
                             .map(|holds| holds.len())
                     } else {
@@ -563,16 +579,13 @@ async fn servers_sweeping_at_once_expire_each_hold_once() {
     let variants = cluster
         .on(0, async || {
             let mut variants = Vec::new();
-            let mut holds = Vec::new();
             for _ in 0..5 {
                 let variant = on_sale(10).await;
                 for _ in 0..4 {
-                    let cart = cart().await;
-                    holds.push(Inventory::hold(&variant, 2).for_(&cart).await.unwrap().id);
+                    testing::expire(&cart().await.hold(&variant, 2).await.unwrap()).await;
                 }
                 variants.push(variant);
             }
-            run_out(&holds).await;
             variants
         })
         .await;

@@ -312,26 +312,79 @@ async fn a_taken_handle_or_sku_is_refused() {
                 .await
                 .unwrap();
 
-            let again = Product::make("Mug").price(usd("9.00")).await;
+            let given = Product::make("Cup").handle("mug").price(usd("7.00")).await;
+            let taken = error(&given.unwrap_err());
             assert_eq!(
-                error(&again.unwrap_err()),
+                taken,
                 Error::HandleTaken {
                     handle: "mug".into()
                 }
+            );
+            assert!(
+                taken.to_string().contains("pass another .handle(..)"),
+                "{taken}"
             );
             let same_sku = Product::make("Cup").price(usd("7.00")).sku("MUG").await;
             assert_eq!(
                 error(&same_sku.unwrap_err()),
                 Error::SkuTaken { sku: "MUG".into() }
             );
-            let cup = Product::make("Cup")
-                .handle("mug-2")
-                .price(usd("7.00"))
-                .sku("CUP")
+            assert_eq!(rows("inventory_products").await, 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_repeated_title_takes_the_next_free_handle() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                let tee = Product::make("Tee").price(usd("9.00")).await.unwrap();
+                handles.push(tee.handle);
+            }
+            assert_eq!(handles, ["tee", "tee-2", "tee-3"]);
+
+            Product::make("Tee")
+                .handle("tee-5")
+                .price(usd("9.00"))
                 .await
                 .unwrap();
-            assert_eq!(cup.handle, "mug-2");
-            assert_eq!(rows("inventory_products").await, 2);
+            Product::make("Teeshirt").price(usd("9.00")).await.unwrap();
+            let tee = Product::make("Tee").price(usd("9.00")).await.unwrap();
+            assert_eq!(tee.handle, "tee-4");
+            let tee = Product::make("Tee").price(usd("9.00")).await.unwrap();
+            assert_eq!(tee.handle, "tee-6");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn servers_making_one_title_each_take_a_free_handle() {
+    let cluster = cluster(3).await;
+    let made = cluster
+        .race(6, |_| {
+            Box::pin(async {
+                Product::make("Tee")
+                    .price(usd("9.00"))
+                    .stock(1)
+                    .await
+                    .map(|tee| tee.handle)
+                    .map_err(|e| error(&e))
+            })
+        })
+        .await;
+    let mut handles: Vec<String> = made.into_iter().map(Result::unwrap).collect();
+    handles.sort();
+    assert_eq!(
+        handles,
+        ["tee", "tee-2", "tee-3", "tee-4", "tee-5", "tee-6"]
+    );
+    cluster
+        .on(0, async || {
+            assert_eq!(rows("inventory_variants").await, 6);
+            assert_eq!(stock_adjusted().await, 6);
         })
         .await;
 }
@@ -353,16 +406,49 @@ async fn servers_making_the_same_product_make_it_once() {
         .await;
     assert_eq!(made.iter().filter(|made| made.is_ok()).count(), 1);
     for refused in made.iter().filter_map(|made| made.as_ref().err()) {
-        assert!(
-            matches!(refused, Error::HandleTaken { .. } | Error::SkuTaken { .. }),
-            "{refused}"
-        );
+        assert_eq!(*refused, Error::SkuTaken { sku: "MUG".into() });
     }
     cluster
         .on(0, async || {
             assert_eq!(rows("inventory_products").await, 1);
             assert_eq!(rows("inventory_variants").await, 1);
             assert_eq!(stock_adjusted().await, 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_product_is_activated_archived_and_drafted() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let mut shirt = Product::make("T-shirt")
+                .price(usd("19.00"))
+                .option("Size", ["S", "M"])
+                .await
+                .unwrap();
+            let mut medium = variants(&shirt).await.remove(1);
+            medium
+                .update()
+                .status(ProductStatus::Archived)
+                .await
+                .unwrap();
+            async fn on_sale(product: &Product) -> Vec<bool> {
+                let mut on_sale = Vec::new();
+                for variant in variants(product).await {
+                    on_sale.push(variant.on_sale().await.unwrap());
+                }
+                on_sale
+            }
+
+            shirt.activate().await.unwrap();
+            assert_eq!(shirt.status, ProductStatus::Active);
+            assert_eq!(on_sale(&shirt).await, [true, false]);
+            shirt.archive().await.unwrap();
+            assert_eq!(on_sale(&shirt).await, [false, false]);
+            shirt.draft().await.unwrap();
+            let read = Product::find(shirt.id).await.unwrap().unwrap();
+            assert_eq!(read.status, ProductStatus::Draft);
         })
         .await;
 }
@@ -610,7 +696,7 @@ async fn another_organizations_stock_cant_be_changed() {
                 .unwrap();
 
             organization(2, "globex").make_current();
-            // Variant::find isn't scoped, as an id from a request may be another's.
+            // Plain Variant::find isn't scoped, so an id from a request may be another's.
             let theirs = Variant::find(variants(&mug).await[0].id)
                 .await
                 .unwrap()
@@ -618,10 +704,11 @@ async fn another_organizations_stock_cant_be_changed() {
             let cart = common::cart().await;
             let not_found = Error::NotInOrganization { product_id: mug.id };
             let refusals = [
-                Inventory::hold(&theirs, 1).for_(&cart).await.map(drop),
+                cart.hold(&theirs, 1).await.map(drop),
                 Inventory::restock(&theirs, 100).await.map(drop),
-                Inventory::set(&theirs).tracked(false).await.map(drop),
+                Inventory::settings(&theirs).tracked(false).await.map(drop),
                 mug.add_value("Colour", "Blue").await.map(drop),
+                mug.clone().archive().await,
             ];
             for refused in refusals {
                 assert_eq!(error(&refused.unwrap_err()), not_found);
@@ -634,6 +721,73 @@ async fn another_organizations_stock_cant_be_changed() {
             Organization::forget_current();
             Inventory::restock(&theirs, 1).await.unwrap();
             assert_eq!(theirs.stock().await.unwrap().on_hand, 6);
+        })
+        .await;
+}
+
+#[cfg(feature = "organization")]
+#[tokio::test]
+async fn the_scoped_lookups_find_only_the_current_organizations() {
+    use laravel_organization::{BelongsToTenant, Organization};
+
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            organization(1, "acme").make_current();
+            let mug = Product::make("Mug")
+                .price(usd("9.00"))
+                .active()
+                .await
+                .unwrap();
+            let variant = variants(&mug).await.remove(0);
+            let found = Variant::scoped().find(variant.id).await.unwrap();
+            assert_eq!(found.map(|found| found.id), Some(variant.id));
+            assert!(Product::scoped().find(mug.id).await.unwrap().is_some());
+
+            organization(2, "globex").make_current();
+            assert!(Variant::scoped().find(variant.id).await.unwrap().is_none());
+            assert!(Product::scoped().find(mug.id).await.unwrap().is_none());
+            // laravel-rust's own find has no scope; the escape reads every organization's.
+            assert!(Variant::find(variant.id).await.unwrap().is_some());
+            let every = Variant::without_organization_scope().count().await.unwrap();
+            assert_eq!(every, 1);
+
+            // With none current, as laravel-organization's scope does, it finds nothing.
+            Organization::forget_current();
+            assert!(Variant::scoped().find(variant.id).await.unwrap().is_none());
+        })
+        .await;
+}
+
+#[cfg(feature = "organization")]
+#[tokio::test]
+async fn a_guests_hold_is_checked_against_the_shop_it_names() {
+    use laravel_organization::Organization;
+
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let (acme, globex) = (organization(1, "acme"), organization(2, "globex"));
+            acme.make_current();
+            let mug = Product::make("Mug")
+                .price(usd("9.00"))
+                .stock(5)
+                .active()
+                .await
+                .unwrap();
+            let variant = variants(&mug).await.remove(0);
+
+            // A guest's request has no organization current, so the storefront names its shop.
+            Organization::forget_current();
+            let cart = common::cart().await;
+            let refused = cart.hold(&variant, 1).in_organization(&globex).await;
+            let not_found = Error::NotInOrganization { product_id: mug.id };
+            assert_eq!(error(&refused.unwrap_err()), not_found);
+            assert_eq!(variant.stock().await.unwrap().held, 0);
+
+            let hold = cart.hold(&variant, 2).in_organization(&acme).await.unwrap();
+            assert_eq!(hold.quantity, 2);
+            assert_eq!(variant.stock().await.unwrap().held, 2);
         })
         .await;
 }

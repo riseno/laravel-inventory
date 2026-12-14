@@ -2,6 +2,7 @@
 //! make, and the catalogue's lookups: `product.variant(..)`, `product.add_value(..)`,
 //! `Variant::find_by_sku(..)`, `Product::find_by_handle(..)` and `Product::active()`.
 
+use std::collections::HashSet;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
@@ -23,6 +24,10 @@ const MOST_VARIANTS: u64 = 2048;
 
 /// How many times a write runs again after a deadlock or serialization failure.
 const ATTEMPTS: u32 = 5;
+
+/// How many times a product with a default handle takes the next free one after another server
+/// took it first.
+const HANDLE_ATTEMPTS: u32 = 32;
 
 /// The longest SKU the variants table takes.
 const LONGEST_SKU: usize = 64;
@@ -107,6 +112,62 @@ impl Product {
         )
     }
 
+    /// Put it on sale, with its `Draft` variants: an `Archived` variant stays off sale.
+    ///
+    /// ```no_run
+    /// # async fn example(mut shirt: laravel_inventory::Product) -> laravel::Result<()> {
+    /// shirt.activate().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotInOrganization`] when an organization is current and the product is another's,
+    /// and the database's when it can't be written.
+    pub async fn activate(&mut self) -> laravel::Result<()> {
+        organization::check(self.organization_id, self.id)?;
+        // The variants first: they aren't on sale until the product is, so a failure between the
+        // two puts nothing on sale.
+        Variant::query()
+            .filter(Variant::product_id.eq(self.id) & Variant::status.eq(ProductStatus::Draft))
+            .update()
+            .status(ProductStatus::Active)
+            .await?;
+        self.update().status(ProductStatus::Active).await
+    }
+
+    /// Take it off sale for good, keeping its variants and their history.
+    ///
+    /// ```no_run
+    /// # async fn example(mut shirt: laravel_inventory::Product) -> laravel::Result<()> {
+    /// shirt.archive().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`activate`](Self::activate).
+    pub async fn archive(&mut self) -> laravel::Result<()> {
+        organization::check(self.organization_id, self.id)?;
+        self.update().status(ProductStatus::Archived).await
+    }
+
+    /// Take it off sale while it's being written, to [`activate`](Self::activate) later.
+    ///
+    /// ```no_run
+    /// # async fn example(mut shirt: laravel_inventory::Product) -> laravel::Result<()> {
+    /// shirt.draft().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`activate`](Self::activate).
+    pub async fn draft(&mut self) -> laravel::Result<()> {
+        organization::check(self.organization_id, self.id)?;
+        self.update().status(ProductStatus::Draft).await
+    }
+
     /// The variant with `values`, one for each option in the options' order, or `None` when
     /// there are too few or too many, or one isn't among its option's values. A product with no
     /// options has one variant, found with no values.
@@ -171,7 +232,11 @@ impl Product {
     ) -> laravel::Result<Vec<Variant>> {
         let value = value.into();
         if value.trim().is_empty() {
-            return Err(Error::invalid(format!("Give {option} a value that isn't blank.")).into());
+            return Err(Error::invalid(
+                "A value can't be blank.",
+                format!("Give {option} a value that isn't blank."),
+            )
+            .into());
         }
         fits("The value", &value)?;
         organization::check(self.organization_id, self.id)?;
@@ -188,11 +253,14 @@ impl Product {
                     .iter()
                     .map(|(known, _)| known.name.as_str())
                     .collect();
-                return Err(Error::invalid(format!(
-                    "{} has no option named {option}; its options are: {}.",
-                    self.title,
-                    names.join(", ")
-                ))
+                return Err(Error::invalid(
+                    format!("There's no option named {option}."),
+                    format!(
+                        "{} has no option named {option}; its options are: {}.",
+                        self.title,
+                        names.join(", ")
+                    ),
+                )
                 .into());
             };
             if options[index]
@@ -200,10 +268,13 @@ impl Product {
                 .iter()
                 .any(|known| same(&known.value, &value))
             {
-                return Err(Error::invalid(format!(
-                    "{option} has the value {value} already: \
-                     find its variants with product.variant(..)."
-                ))
+                return Err(Error::invalid(
+                    format!("{option} has the value {value} already."),
+                    format!(
+                        "{option} has the value {value} already: \
+                         find its variants with product.variant(..)."
+                    ),
+                )
                 .into());
             }
             at_most(
@@ -315,7 +386,9 @@ pub struct PendingProduct {
 
 impl PendingProduct {
     /// Its name in URLs, unique in the organization. The default is the title's slug, such as
-    /// `t-shirt`.
+    /// `t-shirt`, or the first of `t-shirt-2`, `t-shirt-3`.. that's free when another product
+    /// has it. A handle given here that another product has is refused with
+    /// [`Error::HandleTaken`].
     ///
     /// ```no_run
     /// # use laravel_inventory::prelude::*;
@@ -529,30 +602,40 @@ impl PendingProduct {
     /// handle, option name or value is over 255 characters, or a SKU over 64;
     /// [`Error::TooManyVariants`] when the options make more than 2048 variants;
     /// [`Error::HandleTaken`] and [`Error::SkuTaken`] when another product in the organization
-    /// has the handle, or another variant a SKU. Nothing is written when it fails.
+    /// has the handle given with [`handle`](Self::handle), or another variant a SKU. Nothing is
+    /// written when it fails.
     pub async fn save(self) -> laravel::Result<Product> {
         let Some(price) = self.price.clone() else {
-            return Err(Error::invalid(format!(
-                "{} needs a price: give it .price(money) or .prices(prices).",
-                self.title
-            ))
+            return Err(Error::invalid(
+                "A product needs a price.",
+                format!(
+                    "{} needs a price: give it .price(money) or .prices(prices).",
+                    self.title
+                ),
+            )
             .into());
         };
         self.check()?;
         let handle = self.handle.clone().unwrap_or_else(|| self.title.slug());
         if handle.is_empty() {
-            return Err(Error::invalid(format!(
-                "The title {:?} makes no handle: give the product a .handle(..).",
-                self.title
-            ))
+            return Err(Error::invalid(
+                "A product needs a handle.",
+                format!(
+                    "The title {:?} makes no handle: give the product a .handle(..).",
+                    self.title
+                ),
+            )
             .into());
         }
         fits("The handle", &handle)?;
         let organization = current_organization();
-        if Product::query()
-            .filter(Product::organization_id.eq(organization) & Product::handle.eq(handle.as_str()))
-            .exists()
-            .await?
+        if self.handle.is_some()
+            && Product::query()
+                .filter(
+                    Product::organization_id.eq(organization) & Product::handle.eq(handle.as_str()),
+                )
+                .exists()
+                .await?
         {
             return Err(Error::HandleTaken { handle }.into());
         }
@@ -588,9 +671,34 @@ impl PendingProduct {
             allow_backorder: self.allow_backorder,
             low_stock_at: self.low_stock_at,
         };
+        let mut attempts = 0;
+        loop {
+            let handle = match self.handle {
+                Some(_) => handle.clone(),
+                None => free_handle(organization, &handle).await?,
+            };
+            fits("The handle", &handle)?;
+            match self.insert(&handle, &shape).await {
+                Err(error)
+                    if self.handle.is_none()
+                        && attempts < HANDLE_ATTEMPTS
+                        && matches!(
+                            Error::from_laravel(&error),
+                            Some(Error::HandleTaken { .. })
+                        ) =>
+                {
+                    attempts += 1;
+                }
+                written => return written,
+            }
+        }
+    }
+
+    /// Write the product with `handle`, its options and its variants, in one transaction.
+    async fn insert(&self, handle: &str, shape: &Shape) -> laravel::Result<Product> {
         db::transaction_with_attempts(ATTEMPTS, async |_| {
             let product = Product::create()
-                .handle(handle.clone())
+                .handle(handle)
                 .title(self.title.clone())
                 .description(self.description.clone())
                 .status(self.status)
@@ -598,7 +706,7 @@ impl PendingProduct {
                 .map_err(|error| {
                     if db::is_unique_violation(&error) {
                         Error::HandleTaken {
-                            handle: handle.clone(),
+                            handle: handle.to_owned(),
                         }
                         .into()
                     } else {
@@ -624,7 +732,7 @@ impl PendingProduct {
                 }
                 values.push(made);
             }
-            write(&product, mixes(&values), 0, self.sku.as_deref(), &shape).await?;
+            write(&product, mixes(&values), 0, self.sku.as_deref(), shape).await?;
             Ok(product)
         })
         .await
@@ -634,30 +742,37 @@ impl PendingProduct {
     fn check(&self) -> laravel::Result<()> {
         fits("The title", &self.title)?;
         if self.stock < 0 {
-            return Err(Error::invalid(format!(
-                "Stock can't be below 0, and {} is: give .stock(..) 0 or more.",
-                self.stock
-            ))
+            return Err(Error::invalid(
+                "Stock can't be below 0.",
+                format!(
+                    "Stock can't be below 0, and {} is: give .stock(..) 0 or more.",
+                    self.stock
+                ),
+            )
             .into());
         }
         stock::at_most("The stock", self.stock)?;
         if let Some(available) = self.low_stock_at.filter(|available| *available < 0) {
-            return Err(Error::invalid(format!(
-                "low_stock_at can't be below 0, and {available} is: give it 0 or more."
-            ))
+            return Err(Error::invalid(
+                "A low-stock threshold can't be below 0.",
+                format!("low_stock_at can't be below 0, and {available} is: give it 0 or more."),
+            )
             .into());
         }
         if let Some(available) = self.low_stock_at {
-            stock::at_most("low_stock_at", available)?;
+            stock::at_most("A low-stock threshold", available)?;
         }
         let prices = self.price.iter().chain(&self.compare_at);
         if let Some(price) = prices
             .flat_map(Prices::all)
             .find(|price| price.is_negative())
         {
-            return Err(Error::invalid(format!(
-                "A price can't be below 0, and {price} is: give .price(..) and .compare_at(..) 0 or more."
-            ))
+            return Err(Error::invalid(
+                "A price can't be below 0.",
+                format!(
+                    "A price can't be below 0, and {price} is: give .price(..) and .compare_at(..) 0 or more."
+                ),
+            )
             .into());
         }
         let (length, width, height) = self.dimensions_mm.unwrap_or_default();
@@ -670,48 +785,63 @@ impl PendingProduct {
             < 0
         {
             return Err(Error::invalid(
+                "A weight or dimension can't be below 0.",
                 "A weight or dimension can't be below 0: give .weight_grams(..) and .dimensions_mm(..) 0 or more.",
             )
             .into());
         }
         if self.options.len() > MOST_OPTIONS {
-            return Err(Error::invalid(format!(
-                "A product can have at most {MOST_OPTIONS} options, and this has {}: give it fewer.",
-                self.options.len()
-            ))
+            return Err(Error::invalid(
+                format!("A product can have at most {MOST_OPTIONS} options."),
+                format!(
+                    "A product can have at most {MOST_OPTIONS} options, and this has {}: give it fewer.",
+                    self.options.len()
+                ),
+            )
             .into());
         }
         for (i, (name, values)) in self.options.iter().enumerate() {
             if name.trim().is_empty() {
-                return Err(Error::invalid("Give each option a name that isn't blank.").into());
+                return Err(Error::invalid(
+                    "An option's name can't be blank.",
+                    "Give each option a name that isn't blank.",
+                )
+                .into());
             }
             fits("An option's name", name)?;
             if self.options[..i]
                 .iter()
                 .any(|(earlier, _)| same(earlier, name))
             {
-                return Err(Error::invalid(format!(
-                    "Two options are named {name}: give each option one name, with all its values."
-                ))
+                return Err(Error::invalid(
+                    format!("Two options are named {name}."),
+                    format!(
+                        "Two options are named {name}: give each option one name, with all its values."
+                    ),
+                )
                 .into());
             }
             if values.is_empty() {
-                return Err(Error::invalid(format!(
-                    "The option {name} has no values: give it at least one."
-                ))
+                return Err(Error::invalid(
+                    format!("{name} needs a value."),
+                    format!("The option {name} has no values: give it at least one."),
+                )
                 .into());
             }
             for (j, value) in values.iter().enumerate() {
                 if value.trim().is_empty() {
-                    return Err(
-                        Error::invalid(format!("Give {name} values that aren't blank.")).into(),
-                    );
+                    return Err(Error::invalid(
+                        "A value can't be blank.",
+                        format!("Give {name} values that aren't blank."),
+                    )
+                    .into());
                 }
                 fits("A value", value)?;
                 if values[..j].iter().any(|earlier| same(earlier, value)) {
-                    return Err(Error::invalid(format!(
-                        "{name} has the value {value} twice: give each value once."
-                    ))
+                    return Err(Error::invalid(
+                        format!("{name} has the value {value} twice."),
+                        format!("{name} has the value {value} twice: give each value once."),
+                    )
                     .into());
                 }
             }
@@ -757,10 +887,13 @@ async fn write(
         let names: Vec<&str> = mix.iter().map(|value| value.value.as_str()).collect();
         let sku = prefix.map(|prefix| sku(prefix, names.iter().copied()));
         if let Some(long) = sku.as_ref().filter(|sku| sku.chars().count() > LONGEST_SKU) {
-            return Err(Error::invalid(format!(
-                "The SKU {long} is longer than {LONGEST_SKU} characters: \
-                 give the product a shorter .sku(..)."
-            ))
+            return Err(Error::invalid(
+                format!("A SKU can have at most {LONGEST_SKU} characters."),
+                format!(
+                    "The SKU {long} is longer than {LONGEST_SKU} characters: \
+                     give the product a shorter .sku(..)."
+                ),
+            )
             .into());
         }
         let title = if names.is_empty() {
@@ -913,12 +1046,34 @@ fn at_most(counts: impl IntoIterator<Item = usize>) -> laravel::Result<()> {
     Ok(())
 }
 
+/// `slug`, or the first of `slug-2`, `slug-3`.. that no product in `organization` has.
+async fn free_handle(organization: i64, slug: &str) -> laravel::Result<String> {
+    // Lowercased, as MySQL's unique index ignores case.
+    let taken: HashSet<String> = latest(
+        Product::query()
+            .filter(Product::organization_id.eq(organization) & Product::handle.starts_with(slug))
+            .use_write_connection(),
+    )?
+    .pluck(Product::handle)
+    .await?
+    .into_iter()
+    .map(|handle: String| handle.to_lowercase())
+    .collect();
+    let (mut handle, mut n) = (slug.to_owned(), 1);
+    while taken.contains(&handle) {
+        n += 1;
+        handle = format!("{slug}-{n}");
+    }
+    Ok(handle)
+}
+
 /// Refuse `name`, which `what` names, when it's longer than the tables take.
 fn fits(what: &str, name: &str) -> laravel::Result<()> {
     if name.chars().count() > LONGEST_NAME {
-        return Err(Error::invalid(format!(
-            "{what} is longer than {LONGEST_NAME} characters: give a shorter one."
-        ))
+        return Err(Error::invalid(
+            format!("{what} can have at most {LONGEST_NAME} characters."),
+            format!("{what} is longer than {LONGEST_NAME} characters: give a shorter one."),
+        )
         .into());
     }
     Ok(())

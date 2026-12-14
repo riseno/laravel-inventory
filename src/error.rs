@@ -21,7 +21,7 @@ use crate::models::HoldStatus;
 /// use laravel_inventory::prelude::*;
 ///
 /// # async fn example(variant: Variant, cart: impl HoldsStock) -> laravel::Result<()> {
-/// match Inventory::hold(&variant, 2).for_(&cart).await {
+/// match cart.hold(&variant, 2).await {
 ///     Ok(hold) => { /* show it in the cart */ }
 ///     Err(error) if error.is_not_enough_stock() => { /* say how many are left */ }
 ///     Err(error) => return Err(error),
@@ -35,7 +35,7 @@ pub enum Error {
     /// A hold or a sale needs more than the variant has available: on hand less what is held.
     /// Nothing changed.
     #[error(
-        "Variant {variant_id} has {available} available and this needs {requested}, so nothing changed: check variant.stock().await?.can_hold({requested}) first, or allow backorders with Inventory::set(&variant).allow_backorder(true)"
+        "Variant {variant_id} has {available} available and this needs {requested}, so nothing changed: check variant.stock().await?.can_hold({requested}) first, or allow backorders with Inventory::settings(&variant).allow_backorder(true)"
     )]
     #[status(409)]
     NotEnoughStock {
@@ -58,35 +58,37 @@ pub enum Error {
     /// use laravel_inventory::prelude::*;
     ///
     /// # async fn example(id: i64, cart: impl HoldsStock) -> laravel::Result<()> {
-    /// // Variant::find isn't scoped, so a variant id from a request may be another organization's.
+    /// // Plain Variant::find isn't scoped (Variant::scoped().find is), so a variant id from a
+    /// // request may be another organization's.
     /// let variant = Variant::find(id).await?.ok_or_else(|| laravel::Error::msg("no variant"))?;
-    /// match Inventory::hold(&variant, 1).for_(&cart).await {
+    /// match cart.hold(&variant, 1).await {
     ///     Err(error) if error.is_not_in_organization() => { /* answer 404 */ }
     ///     result => { result?; }
     /// }
     /// # Ok(()) }
     /// ```
     #[error(
-        "Product {product_id} is another organization's, so nothing changed: load the current one's, such as with Variant::find_by_sku(..) or Product::find_by_handle(..), or call this with no organization current"
+        "Product {product_id} is another organization's, so nothing changed: load the current one's, such as with Variant::scoped().find(id) or Variant::find_by_sku(..), or call this with no organization current"
     )]
     #[status(404)]
     NotInOrganization { product_id: i64 },
 
     /// The hold was released, expired or committed already. Nothing changed.
     #[error(
-        "Hold {hold_id} is {status:?} already, so nothing changed: only an Active hold can be released or committed, so hold again with Inventory::hold(..)"
+        "Hold {hold_id} is {status:?} already, so nothing changed: only an Active hold can be released or committed, so hold again with owner.hold(..)"
     )]
     #[status(409)]
     HoldNotActive { hold_id: i64, status: HoldStatus },
 
     /// The hold's time ran out before it was committed. Nothing was sold.
     #[error(
-        "Hold {hold_id} ran out of time, so nothing was sold: hold the stock again with Inventory::hold(..), then commit"
+        "Hold {hold_id} ran out of time, so nothing was sold: hold the stock again with owner.hold(..), then commit"
     )]
     #[status(409)]
     HoldExpired { hold_id: i64 },
 
-    /// The hold was moved to another owner by [`Inventory::transfer`](crate::Inventory::transfer)
+    /// The hold was moved to another owner by
+    /// [`transfer_holds_to`](crate::HoldsStock::transfer_holds_to)
     /// after this value of it was read, such as a cart's to its order at checkout: it's the
     /// other owner's to release or commit now. Nothing changed.
     ///
@@ -101,20 +103,20 @@ pub enum Error {
     /// # Ok(()) }
     /// ```
     #[error(
-        "Hold {hold_id} was moved to another owner by Inventory::transfer(..) after it was read, so nothing changed: read the owner's holds again with owner.holds()"
+        "Hold {hold_id} was moved to another owner by owner.transfer_holds_to(..) after it was read, so nothing changed: read the hold again with owner.hold_of(&variant)"
     )]
     #[status(409)]
     HoldMoved { hold_id: i64 },
 
     /// An adjustment would leave less on hand than the holds keep. Nothing changed.
     #[error(
-        "Variant {variant_id} has {held} held, and this would leave {on_hand} on hand, so nothing changed: release holds first, or allow backorders with Inventory::set(&variant).allow_backorder(true)"
+        "Variant {variant_id} has {held} held, and this would leave {on_hand_after} on hand, so nothing changed: release holds first, or allow backorders with Inventory::settings(&variant).allow_backorder(true)"
     )]
     #[status(409)]
     BelowHeld {
         variant_id: i64,
         held: i64,
-        on_hand: i64,
+        on_hand_after: i64,
     },
 
     /// An adjustment of the variant with this key was made already, with another reason or
@@ -135,9 +137,10 @@ pub enum Error {
     #[status(409)]
     KeyReused { key: String },
 
-    /// Another product in the organization has the handle.
+    /// Another product in the organization has the handle given with `.handle(..)`. A default
+    /// handle takes the next free one, such as `tee-2`, instead.
     #[error(
-        "Another product has the handle `{handle}`, so nothing was saved: give this one its own with .handle(..)"
+        "Another product has the handle `{handle}`, so nothing was saved: pass another .handle(..)"
     )]
     #[status(409)]
     HandleTaken { handle: String },
@@ -156,10 +159,26 @@ pub enum Error {
     #[status(422)]
     TooManyVariants { variants: u64, most: u64 },
 
-    /// An argument isn't one the call can take, as `message` says.
+    /// An argument isn't one the call can take. `reason` says what to fix in a customer's
+    /// words, such as "A quantity can't be over 1,000,000,000.", and is the `message` a JSON
+    /// client gets; `message` says it for the developer, naming the call.
+    ///
+    /// ```
+    /// use laravel_inventory::Error;
+    ///
+    /// let error = Error::Invalid {
+    ///     reason: "A quantity must be 1 or more.".into(),
+    ///     message: "An adjustment of 0 changes nothing: give a quantity of 1 or more".into(),
+    /// };
+    /// assert_eq!(error.message(), "A quantity must be 1 or more.");
+    /// ```
     #[error("{message}")]
     #[status(422)]
-    Invalid { message: String },
+    Invalid {
+        #[serde(skip)]
+        reason: String,
+        message: String,
+    },
 
     /// A setting isn't one the package can work with, as `message` says.
     #[error("{setting} {message}")]
@@ -182,9 +201,11 @@ impl Error {
         }
     }
 
-    /// The error of an argument that's wrong, as `message` says.
-    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+    /// The error of an argument that's wrong: `reason` for the customer, `message` for the
+    /// developer.
+    pub(crate) fn invalid(reason: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Invalid {
+            reason: reason.into(),
             message: message.into(),
         }
     }
@@ -221,12 +242,14 @@ impl Error {
                 format!("{held} of these are kept for customers, so there can't be fewer on hand.")
             }
             Self::KeyReused { .. } => "That was done already, with other details.".to_owned(),
-            Self::HandleTaken { handle } => format!("Another product has the handle {handle}."),
+            Self::HandleTaken { handle } => {
+                format!("Another product has the handle {handle}: choose another.")
+            }
             Self::SkuTaken { sku } => format!("Another variant has the SKU {sku}."),
             Self::TooManyVariants { most, .. } => {
                 format!("A product can have at most {most} variants.")
             }
-            Self::Invalid { .. } => "That isn't something inventory can do.".to_owned(),
+            Self::Invalid { reason, .. } => reason.clone(),
             Self::Config { .. } => "Inventory isn't set up right yet.".to_owned(),
             Self::Money(error) => error.to_string(),
         }
@@ -275,7 +298,7 @@ macro_rules! checks {
         /// use laravel_inventory::prelude::*;
         ///
         /// # async fn example(variant: Variant, cart: impl HoldsStock) -> laravel::Result<()> {
-        /// match Inventory::hold(&variant, 1).for_(&cart).await {
+        /// match cart.hold(&variant, 1).await {
         ///     Err(error) if error.is_not_enough_stock() => { /* sold out */ }
         ///     result => { result?; }
         /// }
@@ -374,11 +397,14 @@ mod tests {
         assert_eq!(not_active.body()["status"], "committed");
         assert!(not_active.to_string().contains("Committed already"));
 
-        let invalid = Error::invalid("give a positive quantity").body();
-        assert_eq!(invalid["error"], "invalid");
         assert_eq!(
-            invalid["message"], "That isn't something inventory can do.",
-            "the developer's message stays in the log"
+            Error::invalid(
+                "A quantity can't be over 1,000,000,000.",
+                "cart.hold(&variant, quantity) is 1000000001: give 1,000,000,000 or fewer"
+            )
+            .body(),
+            json!({ "message": "A quantity can't be over 1,000,000,000.", "error": "invalid" }),
+            "the customer is told why, and the developer's message stays in the log"
         );
 
         assert_eq!(

@@ -27,7 +27,7 @@ at the crate root.
 
 | Item | Does |
 | --- | --- |
-| `InventoryServiceProvider::new()` | Registers the migrations, the `inventory:sweep` command and its every-minute schedule, a one-second outbox tick, and JSON rendering of refusals. |
+| `InventoryServiceProvider::new()` | Registers the migrations, the `inventory:sweep` command and its every-minute schedule, a one-second outbox tick (`serve` runs it on every server), and JSON rendering of refusals. |
 | `impl HoldsStock for Cart {}` | Lets a model own holds. Its key must be `u64` or `i64` (`OwnerKey` is sealed). |
 | `owner.holds()` | `db::Builder<Hold>` of the owner's `Active` holds, including any past their time the sweep hasn't reached. |
 | `InventoryConfig { hold_for }` | The settings, read at boot. See [Tables and settings](#tables-and-settings). |
@@ -37,7 +37,7 @@ at the crate root.
 | Item | Does |
 | --- | --- |
 | `Product::make(title)` | A `PendingProduct`. Await it, or call `.save()`. One transaction. |
-| `.handle(h)` | The handle, unique per organization. Default: the title's slug. |
+| `.handle(h)` | The handle, unique per organization. Default: the title's slug, then `-2`, `-3`… when it's taken, even by two servers at once. A `.handle(h)` that's taken is `HandleTaken`. |
 | `.description(text)` | The description. |
 | `.price(Money)` / `.prices(Prices)` | The price of every variant, in one currency or several. Required. |
 | `.compare_at(Money)` | The "was" price, kept as a JSON price list. |
@@ -50,6 +50,9 @@ at the crate root.
 | `.allow_backorder(bool)` | Sell past zero. Default `false`. |
 | `.low_stock_at(n)` | The `LowStock` threshold. Default none. |
 | `.active()` | The product and its variants are `Active`. Default `Draft`. |
+| `product.activate()` | Puts the product on sale, with its `Draft` variants. An `Archived` variant stays off sale. |
+| `product.archive()` | Takes it off sale for good, keeping its variants and their history. |
+| `product.draft()` | Takes it off sale while it's being written. |
 | `product.variant([values])` | `Option<Variant>`: the variant with these values, in option order. |
 | `product.add_value(option, value)` | Adds a value to an option and returns the new variants, priced as the first, with none on hand. |
 | `Product::find_by_handle(h)` | `Option<Product>` in the current organization. |
@@ -57,9 +60,10 @@ at the crate root.
 | `Variant::find_by_sku(sku)` | `Option<Variant>` in the current organization. |
 | `variant.on_sale()` | `true` when the variant and its product are `Active`. |
 | `variant.stock()` | The variant's `Stock`. |
-| `variant.movements()` | `db::Builder<Movement>`, the variant's log. |
+| `variant.movements()` | `db::Builder<Movement>`, the variant's log, newest first. |
 
-`Stock { on_hand, held, available, tracked, allow_backorder, low_stock_at }` is a snapshot.
+`Stock { on_hand, held, available, tracked, allow_backorder, low_stock_at }` is a `Serialize`
+snapshot.
 `available` is `on_hand - held`. `stock.can_hold(n)` is `true` when `n` could be held (always when
 not tracked or backorders are allowed), and `stock.in_stock()` when `available > 0`.
 
@@ -70,36 +74,41 @@ title, handle, option name, value or variant title (its values joined by ` / `) 
 characters; a SKU over 64; a price, `compare_at`, weight or dimension below 0; and a `stock` or
 `low_stock_at` over 1,000,000,000. A model `update()` of a product or variant isn't checked.
 
-`Product::find`, `Variant::find` and `query()` aren't scoped to the organization: see
-[Organizations](#organizations).
+Plain `Product::find`, `Variant::find`, `query()` and the default route binding aren't scoped to
+the organization: see [Organizations](#organizations) for the scoped ones.
 
 ## Holds
 
 | Item | Does |
 | --- | --- |
-| `Inventory::hold(&variant, n)` | A `PendingHold`, of 1 to 1,000,000,000. Await it for the `Hold`. |
-| `.for_(&owner)` | The owner, any `HoldsStock` model. Required. |
+| `owner.hold(&variant, n)` | A `PendingHold`, of 1 to 1,000,000,000. Await it for the `Hold`. A hold of 0 is `Invalid`: release the line instead. |
 | `.expires_in(span)` | How long, from 1 second to 30 days. Default `hold_for` (15 minutes). The time is the database's clock. |
-| `Inventory::release(&owner)` | Releases all the owner's active holds. Returns the `Vec<Hold>`. |
-| `Inventory::commit(&owner)` | Sells all the owner's active holds: `on_hand` and `held` both drop. All or none. Returns the `Vec<Hold>`. |
-| `Inventory::transfer(&from, &to)` | A `PendingTransfer`. Moves the active holds of `from` to `to`, merging the same variant by adding quantities. Await it for the `Vec<Hold>`. |
+| `.in_organization(&org)` | With the `organization` feature: hold only an `org` variant, checked as the current organization is. For a storefront's guest. |
+| `owner.hold_of(&variant)` | `Option<Hold>`, the owner's active hold of the variant. |
+| `owner.release()` | A `PendingRelease` of all the owner's active holds. Await it for the `Vec<Hold>` released. |
+| `.only(&variant)` | Only the hold of that variant, such as a line taken out of a cart. |
+| `owner.commit()` | Sells all the owner's active holds: `on_hand` and `held` both drop. All or none. Returns the `Vec<Hold>`. |
+| `owner.transfer_holds_to(&to)` | A `PendingTransfer`. Moves the owner's active holds to `to`, merging the same variant by adding quantities. Await it for the `Vec<Hold>`. |
 | `.expires_in(span)` | The new time for the moved holds, from 1 second to 30 days. |
 | `Inventory::sweep()` | Expires the holds past their time. Returns how many (`u64`). A stock row it can't expire is logged at `error` with its `stock_level_id` and skipped. |
-| `hold.release()` | Releases one hold. `HoldMoved` when a `transfer` moved it since it was read. |
-| `hold.commit()` | Sells one hold. `HoldMoved` when a `transfer` moved it since it was read. |
+| `hold.release()` | Releases one hold. `HoldMoved` when a `transfer_holds_to` moved it since it was read. |
+| `hold.commit()` | Sells one hold. `HoldMoved` when a `transfer_holds_to` moved it since it was read. |
 | `hold.owner::<M>()` | `Option<M>`, the owner. |
 
 A hold **sets** what the owner keeps of a variant, rather than adding to it, and starts the time
 again.
 
-A hold past its time is `Expired` before the sweep runs: `hold` and `transfer` expire it first,
-and `commit` refuses it with `HoldExpired`.
+A hold past its time is `Expired` before the sweep runs: `hold` and `transfer_holds_to` expire it
+first, and `commit` refuses it with `HoldExpired`.
+
+`release()`, `commit()` and `transfer_holds_to()` are safe to replay: a second call finds nothing
+left to move or sell and returns `Ok(vec![])`. `.key(..)` is for adjustments only.
 
 **A moved hold is the new owner's.** It keeps its id, and the cart's old `Hold` value is refused
 with `HoldMoved` by `release()` and `commit()`, leaving the order's hold as it is. Use what
-`transfer` returned, or re-read the holds (`order.holds()`).
+`transfer_holds_to` returned, or re-read the holds (`order.holds()`).
 
-**Merges.** When `transfer` merges a cart's hold into one the order has, the cart's hold is marked
+**Merges.** When `transfer_holds_to` merges a cart's hold into one the order has, the cart's hold is marked
 `Released` with no movement. If the two holds' `counted` flags differ, it writes one `Hold`
 movement of `(to.counted - from.counted) * from.quantity`.
 
@@ -116,15 +125,15 @@ difference.
 | `Inventory::damage(&variant, n)` | Removes `n` on hand (`Damage`). |
 | `Inventory::returned(&variant, n)` | Adds `n` on hand (`Return`). |
 | `.because(note)` | The movement's note. |
-| `.reference(&model)` | The model the movement came from, an order or a purchase order. |
+| `.reference(&model)` | The model the movement came from, an order or a purchase order: any `&impl Model<Key: OwnerKey>`, a model with a `u64` or `i64` key. |
 | `.key(key)` | Makes it once per variant: a second call with the key returns the first `Movement`, with no event. Another reason or quantity with the key is `KeyReused`. 1 to 128 characters. |
-| `Inventory::set(&variant)` | A `PendingSettings`. Await it for the `Stock`. |
+| `Inventory::settings(&variant)` | A `PendingSettings`. Await it for the `Stock`. |
 | `.tracked(bool)`, `.allow_backorder(bool)` | The settings. |
 | `.low_stock_at(n)` | `5` or `None`, at most 1,000,000,000. |
 
 Each adjustment awaits to its `Movement`. A quantity or count is 1 (0 for `correct`) to
 1,000,000,000. One that would leave on hand under held is `BelowHeld`, unless backorders are
-allowed. `set` writes no movement and records no event.
+allowed. `settings` writes no movement and records no event.
 
 ## Models
 
@@ -162,7 +171,8 @@ Each is `#[non_exhaustive]` with an `id` (a ULID). They implement `InventoryEven
 | `LowStock` | `variant_id`, `available`, `threshold` | Available falls to or below `low_stock_at` from above it. Not again until it rises above. |
 
 Events are written to `inventory_outbox` in the transaction that made the change and published by
-a one-second tick: **at least once**. `Outbox::publish()` publishes now, and `Outbox::pending()`
+a one-second tick that `serve` runs on every server: **at least once**. A `#[listener(queued)]` then
+waits in the queue until a `queue:work` runs it. `Outbox::publish()` publishes now, and `Outbox::pending()`
 counts what's waiting. `Inbox::once(consumer, event_id, work)` runs `work` once per consumer and
 event, and is how a listener marked `#[listener(queued)]` survives a second delivery.
 
@@ -170,19 +180,25 @@ event, and is how a listener marked `#[listener(queued)]` survives a second deli
 
 | Command | Does |
 | --- | --- |
-| `inventory:sweep` | Expires holds past their time (`Inventory::sweep`). Prints `Expired N holds.` Scheduled every minute. |
+| `inventory:sweep` | Expires holds past their time (`Inventory::sweep`). Prints `Expired 1 hold.` or `Expired N holds.` as a status line on stderr (read it in a test with `assert_error_output_contains`). Scheduled every minute. |
 
 ## Organizations
 
 With the `organization` feature, `organization_id` is the current organization's id when a product
 or variant is made (0 outside one). `Product::find_by_handle`, `Product::active` and
-`Variant::find_by_sku` look only in the current one; `Product::find`, `Variant::find` and
-`query()` don't. Handles and SKUs are unique per organization. Stock rows, holds and movements
+`Variant::find_by_sku` look only in the current one. Product and Variant are laravel-organization's
+`BelongsToTenant`: `Variant::scoped().find(id)` and the `Scoped<Variant>` route extractor find only
+the current organization's (another's is `None`, or a 404), and
+`Variant::without_organization_scope()` reads every organization's. Plain `Product::find`,
+`Variant::find`, `query()` and the default route binding (a `Variant` handler argument) aren't
+scoped: laravel-rust 0.3's `#[model]` makes them with no scope. With no organization current,
+`scoped()` finds nothing, as laravel-organization's scope does. Handles and SKUs are unique per organization. Stock rows, holds and movements
 follow their variant. Use `organization.execute(|| ..)` outside a request.
 
-When an organization is current, `Inventory::hold`, the adjustments, `Inventory::set` and
-`product.add_value` refuse another organization's variant or product with `NotInOrganization`
-(404). With none current, they take any.
+When an organization is current, `owner.hold`, the adjustments, `Inventory::settings`,
+`product.add_value`, `activate`, `archive` and `draft` refuse another organization's variant or
+product with `NotInOrganization` (404). With none current, they take any: a storefront's guest
+holds with `.in_organization(&shop)`, which checks the shop's as the current one is.
 
 ## Testing your app
 
@@ -191,6 +207,8 @@ When an organization is current, `Inventory::hold`, the adjustments, `Inventory:
 | Function | Does |
 | --- | --- |
 | `variant(stock).await` | An `Active` one-variant product with `stock` on hand. |
+| `expire(&hold).await` | Makes an active hold run out now, for the next sweep. Waiting can't: PostgreSQL's clock stands still in a `#[laravel::test]`'s transaction. |
+| `low_stock(variant_id, available, threshold)` | A `LowStock` with a new id, to `laravel::event::dispatch` in a listener's test. |
 | `assert_available(&variant, n).await` | Panics unless `available` is `n`. |
 | `assert_held(&variant, n).await` | Panics unless `held` is `n`. |
 | `assert_moved(&variant, reason, change).await` | Panics unless the newest movement with that reason changed `held` (`Hold`, `Release`, `Expire`) or `on_hand` (the rest) by `change`. |
@@ -206,16 +224,16 @@ gets `{"message": .., "error": code, ..fields}`.
 | --- | --- | --- | --- |
 | `NotEnoughStock` (`not_enough_stock`) | `variant_id`, `available`, `requested` | 409 | Tell the customer, offer `available`. |
 | `NotForSale` (`not_for_sale`) | `variant_id` | 409 | Remove the line: the variant or its product isn't `Active`. |
-| `NotInOrganization` (`not_in_organization`) | `product_id` | 404 | The variant or product is another organization's: load the current one's. |
+| `NotInOrganization` (`not_in_organization`) | `product_id` | 404 | The variant or product is another organization's: load the current one's, with `Variant::scoped()` or `Scoped<Variant>`. |
 | `HoldNotActive` (`hold_not_active`) | `hold_id`, `status` | 409 | The hold ended: hold again. |
 | `HoldExpired` (`hold_expired`) | `hold_id` | 409 | Hold again, then commit. |
-| `HoldMoved` (`hold_moved`) | `hold_id` | 409 | A `transfer` moved it since it was read: re-read the new owner's holds. |
-| `BelowHeld` (`below_held`) | `variant_id`, `held`, `on_hand` | 409 | Release holds first, or allow backorders. |
+| `HoldMoved` (`hold_moved`) | `hold_id` | 409 | A `transfer_holds_to` moved it since it was read: re-read the new owner's holds. |
+| `BelowHeld` (`below_held`) | `variant_id`, `held`, `on_hand_after` (what the adjustment would leave) | 409 | Release holds first, or allow backorders. |
 | `KeyReused` (`key_reused`) | `key` | 409 | The key made another adjustment: give each its own key. |
-| `HandleTaken` (`handle_taken`) | `handle` | 409 | Pick another handle. |
+| `HandleTaken` (`handle_taken`) | `handle` | 409 | Pass another `.handle(..)`. A default handle gets a suffix instead. |
 | `SkuTaken` (`sku_taken`) | `sku` | 409 | Pick another SKU prefix. |
 | `TooManyVariants` (`too_many_variants`) | `variants`, `most` (2048) | 422 | Fewer options or values. |
-| `Invalid` (`invalid`) | `message` | 422 | Fix the argument: a zero quantity, one over 1,000,000,000, a missing price, an unknown option. |
+| `Invalid` (`invalid`) | `message`, the reason for a customer (`A quantity must be 1 or more.`) | 422 | Fix the argument: a zero quantity, one over 1,000,000,000, a missing price, an unknown option. |
 | `Config` (`config`) | `setting`, `message` | 500 | Fix the setting. |
 | `Money` (`money`) | laravel-currency's | 422 | A price the currency can't hold. |
 

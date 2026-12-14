@@ -54,10 +54,8 @@ async fn request(i: usize, variants: &[Variant]) -> Done {
         // A shopper changes their mind, then empties the cart.
         0 => {
             let cart = cart().await;
-            if done
-                .held(Inventory::hold(a, quantity).for_(&cart).await)
-                .is_some()
-                && let Some(hold) = done.held(Inventory::hold(a, quantity + 1).for_(&cart).await)
+            if done.held(cart.hold(a, quantity).await).is_some()
+                && let Some(hold) = done.held(cart.hold(a, quantity + 1).await)
             {
                 assert_eq!(
                     hold.quantity,
@@ -65,31 +63,31 @@ async fn request(i: usize, variants: &[Variant]) -> Done {
                     "holding again sets the quantity"
                 );
             }
-            done.held(Inventory::hold(b, 1).for_(&cart).await);
-            Inventory::release(&cart).await.unwrap();
+            done.held(cart.hold(b, 1).await);
+            cart.release().await.unwrap();
         }
         // A checkout: the cart's holds move to its order, which is paid.
         1 => {
             let (cart, order) = (cart().await, cart().await);
-            done.held(Inventory::hold(a, quantity).for_(&cart).await);
-            done.held(Inventory::hold(b, 1).for_(&cart).await);
-            Inventory::transfer(&cart, &order).await.unwrap();
-            Inventory::commit(&order).await.unwrap();
+            done.held(cart.hold(a, quantity).await);
+            done.held(cart.hold(b, 1).await);
+            cart.transfer_holds_to(&order).await.unwrap();
+            order.commit().await.unwrap();
         }
         // A checkout into an order that holds the variant already, sold hold by hold.
         2 => {
             let (cart, order) = (cart().await, cart().await);
-            done.held(Inventory::hold(a, 1).for_(&order).await);
-            done.held(Inventory::hold(a, quantity).for_(&cart).await);
-            for hold in Inventory::transfer(&cart, &order).await.unwrap() {
+            done.held(order.hold(a, 1).await);
+            done.held(cart.hold(a, quantity).await);
+            for hold in cart.transfer_holds_to(&order).await.unwrap() {
                 hold.commit().await.unwrap();
             }
-            Inventory::commit(&order).await.unwrap();
+            order.commit().await.unwrap();
         }
         // An abandoned cart: its time runs out, a sweep gives the stock back, and paying fails.
         3 => {
             let cart = cart().await;
-            if let Some(hold) = done.held(Inventory::hold(a, quantity).for_(&cart).await) {
+            if let Some(hold) = done.held(cart.hold(a, quantity).await) {
                 db::table("inventory_holds")
                     .filter(col("id").eq(hold.id))
                     .update(values! { expires_at: Timestamp::now() - 24.hours() })
@@ -98,7 +96,7 @@ async fn request(i: usize, variants: &[Variant]) -> Done {
                 done.ran_out = Some(hold.id);
             }
             done.swept = Inventory::sweep().await.unwrap();
-            match Inventory::commit(&cart).await {
+            match cart.commit().await {
                 Err(e) => assert!(e.is_hold_expired(), "{e}"),
                 Ok(sold) => assert!(sold.is_empty(), "an expired hold sold: {sold:?}"),
             }

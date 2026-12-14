@@ -15,7 +15,10 @@ pub(crate) struct Sweep;
 impl Sweep {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
         let expired = Inventory::sweep().await?;
-        console.info(format!("Expired {expired} holds."));
+        console.info(format!(
+            "Expired {expired} hold{}.",
+            if expired == 1 { "" } else { "s" }
+        ));
         Ok(())
     }
 }

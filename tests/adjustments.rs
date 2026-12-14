@@ -79,22 +79,51 @@ async fn a_quantity_or_a_key_out_of_range_is_invalid() {
     cluster
         .on(0, async || {
             let variant = variant().await;
-            for adjustment in [
-                Inventory::restock(&variant, 0),
-                Inventory::damage(&variant, -1),
-                Inventory::returned(&variant, 0),
-                Inventory::correct(&variant, -1),
-                Inventory::restock(&variant, 1_000_000_001),
-                Inventory::restock(&variant, i64::MAX),
-                Inventory::correct(&variant, 1_000_000_001),
-                Inventory::restock(&variant, 1).key(""),
-                Inventory::restock(&variant, 1).key("  "),
-                Inventory::restock(&variant, 1).key("k".repeat(129)),
+            let key = "A key must have 1 to 128 characters.";
+            for (adjustment, reason) in [
+                (
+                    Inventory::restock(&variant, 0),
+                    "A quantity must be 1 or more.",
+                ),
+                (
+                    Inventory::damage(&variant, -1),
+                    "A quantity must be 1 or more.",
+                ),
+                (
+                    Inventory::returned(&variant, 0),
+                    "A quantity must be 1 or more.",
+                ),
+                (
+                    Inventory::correct(&variant, -1),
+                    "A count can't be below 0.",
+                ),
+                (
+                    Inventory::restock(&variant, 1_000_000_001),
+                    "A quantity can't be over 1,000,000,000.",
+                ),
+                (
+                    Inventory::restock(&variant, i64::MAX),
+                    "A quantity can't be over 1,000,000,000.",
+                ),
+                (
+                    Inventory::correct(&variant, 1_000_000_001),
+                    "A count can't be over 1,000,000,000.",
+                ),
+                (Inventory::restock(&variant, 1).key(""), key),
+                (Inventory::restock(&variant, 1).key("  "), key),
+                (Inventory::restock(&variant, 1).key("k".repeat(129)), key),
             ] {
-                let invalid = adjustment.await.unwrap_err();
-                assert!(invalid.is_invalid(), "{invalid}");
+                let invalid = error(&adjustment.await.unwrap_err());
+                assert!(matches!(invalid, Error::Invalid { .. }), "{invalid}");
+                assert_eq!(
+                    invalid.message(),
+                    reason,
+                    "a JSON client is told why: {invalid}"
+                );
             }
-            let threshold = Inventory::set(&variant).low_stock_at(1_000_000_001).await;
+            let threshold = Inventory::settings(&variant)
+                .low_stock_at(1_000_000_001)
+                .await;
             assert!(threshold.unwrap_err().is_invalid());
             assert_eq!(variant.movements().count().await.unwrap(), 0);
             assert!(adjusted().await.is_empty());
@@ -170,7 +199,7 @@ async fn an_untracked_variant_still_counts_its_adjustments() {
     cluster
         .on(0, async || {
             let variant = variant().await;
-            Inventory::set(&variant).tracked(false).await.unwrap();
+            Inventory::settings(&variant).tracked(false).await.unwrap();
             Inventory::restock(&variant, 3).await.unwrap();
             Inventory::damage(&variant, 1).await.unwrap();
             let stock = variant.stock().await.unwrap();
@@ -187,11 +216,11 @@ async fn settings_change_only_what_is_set_and_move_no_stock() {
     cluster
         .on(0, async || {
             let variant = variant().await;
-            let untouched = Inventory::set(&variant).await.unwrap();
+            let untouched = Inventory::settings(&variant).await.unwrap();
             assert!(untouched.tracked && !untouched.allow_backorder);
             assert_eq!(untouched.low_stock_at, None);
 
-            let stock = Inventory::set(&variant)
+            let stock = Inventory::settings(&variant)
                 .tracked(false)
                 .allow_backorder(true)
                 .low_stock_at(5)
@@ -200,14 +229,20 @@ async fn settings_change_only_what_is_set_and_move_no_stock() {
             assert!(!stock.tracked && stock.allow_backorder);
             assert_eq!(stock.low_stock_at, Some(5));
 
-            let stock = Inventory::set(&variant).low_stock_at(None).await.unwrap();
+            let stock = Inventory::settings(&variant)
+                .low_stock_at(None)
+                .await
+                .unwrap();
             assert!(
                 !stock.tracked && stock.allow_backorder,
                 "only what's set changes"
             );
             assert_eq!(stock.low_stock_at, None);
 
-            let invalid = Inventory::set(&variant).low_stock_at(-1).await.unwrap_err();
+            let invalid = Inventory::settings(&variant)
+                .low_stock_at(-1)
+                .await
+                .unwrap_err();
             assert!(invalid.is_invalid(), "{invalid}");
 
             assert_eq!(variant.movements().count().await.unwrap(), 0);
@@ -222,7 +257,7 @@ async fn damage_that_crosses_the_threshold_records_low_stock() {
     cluster
         .on(0, async || {
             let variant = variant().await;
-            Inventory::set(&variant).low_stock_at(5).await.unwrap();
+            Inventory::settings(&variant).low_stock_at(5).await.unwrap();
             Inventory::restock(&variant, 10).await.unwrap();
             Inventory::damage(&variant, 4).await.unwrap();
             assert!(

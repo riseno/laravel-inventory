@@ -7,7 +7,7 @@ append-only movement log, and stock events through an outbox.
 ## At a glance
 
 ```toml
-laravel-inventory = "0.1"   # features: organization
+laravel-inventory = { git = "https://github.com/riseno/laravel-inventory", rev = "<commit>" }   # features: organization
 ```
 
 ```rust,no_run
@@ -25,9 +25,9 @@ let shirt = Product::make("T-shirt")
     .stock(10).active().save().await?;                    // 10 of each, one Restock movement each
 let variant = shirt.variant(["S", "Red"]).await?.expect("S / Red exists");
 
-Inventory::hold(&variant, 2).for_(&cart).await?;          // 15 minutes; Err(NotEnoughStock) when short
-Inventory::transfer(&cart, &order).await?;                // checkout: the cart's holds become the order's
-Inventory::commit(&order).await?;                         // paid: held and on hand both drop
+cart.hold(&variant, 2).await?;                            // 15 minutes; Err(NotEnoughStock) when short
+cart.transfer_holds_to(&order).await?;                    // checkout: the cart's holds become the order's
+order.commit().await?;                                    // paid: held and on hand both drop
 Inventory::restock(&variant, 24).because("PO-1042").await?;
 # Ok(()) }
 ```
@@ -53,10 +53,12 @@ Every type, method, error, event, setting and table is in the [reference](docs/a
 
 ## Install
 
+0.1.0 isn't on crates.io yet: until it is, depend on a commit of the repository.
+
 ```toml
 [dependencies]
-laravel-inventory = "0.1"
-# laravel-inventory = { version = "0.1", features = ["organization"] }
+laravel-inventory = { git = "https://github.com/riseno/laravel-inventory", rev = "<commit>" }
+# with organizations: features = ["organization"], and see Organizations
 ```
 
 ```rust,no_run
@@ -115,8 +117,9 @@ let mug = Product::make("Mug").price(Money::of("9.00", "USD")?).sku("MUG").stock
 
 - Each mix of one value per option is a variant, titled `S / Red`, in option order. A product
   with no options has one variant, titled after the product.
-- The handle is the title's slug (`t-shirt`) unless `.handle(..)` says. Handles and SKUs are
-  unique in the organization: `HandleTaken` and `SkuTaken` say which.
+- The handle is the title's slug (`t-shirt`) unless `.handle(..)` says. A second `T-shirt` gets
+  `t-shirt-2`, then `t-shirt-3`, even made on two servers at once. Handles and SKUs are unique in
+  the organization: a `.handle(..)` or SKU that's taken is `HandleTaken` or `SkuTaken`.
 - A price is required (`.price(Money)` or `.prices(Prices)` with prices in several currencies).
   `.compare_at(Money)` is the struck-through "was" price.
 - More than 2048 variants is `TooManyVariants`, before anything is written. Add a value to a
@@ -127,6 +130,18 @@ let mug = Product::make("Mug").price(Money::of("9.00", "USD")?).sku("MUG").stock
   weight or dimension below 0, and `.stock(..)` or `.low_stock_at(..)` over 1,000,000,000.
 - `.tracked(false)` for stock that never runs out, `.allow_backorder(true)` to sell past zero,
   `.low_stock_at(5)` for [`LowStock`](#low-stock-events).
+- `shirt.archive().await?` takes it off sale for good, `shirt.draft().await?` while it's being
+  written, and `shirt.activate().await?` puts it on sale with its `Draft` variants.
+- Reprice one variant with a model update; its stock changes only through `Inventory`:
+
+```rust,no_run
+# use laravel_inventory::prelude::*;
+use laravel::model::update;
+
+# async fn example(mut variant: Variant) -> laravel::Result<()> {
+update!(variant { price: Prices::new(Money::of("21.00", "USD")?) }).await?;
+# Ok(()) }
+```
 
 ## Find a variant
 
@@ -157,20 +172,21 @@ product are both `Active`.
 # #[laravel::model::model] pub struct Cart { pub id: u64 }
 # impl HoldsStock for Cart {}
 # async fn example(variant: Variant, cart: Cart) -> laravel::Result<()> {
-let hold = Inventory::hold(&variant, 2).for_(&cart).await?;                // 2 kept for 15 minutes
-Inventory::hold(&variant, 3).for_(&cart).expires_in(30.minutes()).await?;  // now 3, for 30 minutes
+let hold = cart.hold(&variant, 2).await?;                 // 2 kept for 15 minutes
+cart.hold(&variant, 3).expires_in(30.minutes()).await?;   // now 3, for 30 minutes
 
-match Inventory::hold(&variant, 50).for_(&cart).await {
+match cart.hold(&variant, 50).await {
     Err(error) if error.is_not_enough_stock() => println!("sold out"),
     result => { result?; }
 }
+let line = cart.hold_of(&variant).await?;                 // Option<Hold>: the cart's hold of it
 let lines = cart.holds().get().await?;                    // the cart's active holds
 # Ok(()) }
 ```
 
 - A hold *sets* what the owner keeps of a variant: holding 3 after 2 keeps 3, not 5, and starts
   the time again. A cart that changes a line's quantity calls `hold` again, and a request sent
-  twice holds once.
+  twice holds once. A hold of 0 is `Invalid`: a removed line is `cart.release().only(&variant)`.
 - It takes stock with one conditional update the database's CHECK backs, so two servers can't both
   take the last one: one gets `NotEnoughStock { available, requested }`. `available` counts what
   the owner holds already, as what it could hold.
@@ -178,6 +194,8 @@ let lines = cart.holds().get().await?;                    // the cart's active h
   runs out, and its holds change no stock; holding again once it's tracked takes the stock.
 - A hold is of 1 to 1,000,000,000, for 1 second to 30 days: anything else is `Invalid`.
 - `cart.holds()` lists `Active` holds, including any past their time that the sweep hasn't reached.
+  Find a line's hold with `cart.hold_of(&variant)`, not by a hold id from a request: a transfer
+  keeps a hold's id, so a cart's old id can name its order's hold.
 
 ## Move holds to an order and commit at payment
 
@@ -190,10 +208,10 @@ let lines = cart.holds().get().await?;                    // the cart's active h
 # async fn example(cart: Cart, order: Order) -> laravel::Result<()> {
 // Checkout: the cart's holds become the order's in one transaction, so nothing can take the
 // stock between them. An hour to pay.
-let holds = Inventory::transfer(&cart, &order).expires_in(60.minutes()).await?;
+let holds = cart.transfer_holds_to(&order).expires_in(60.minutes()).await?;
 
 // Paid: held and on hand both drop, all of the order's holds or none
-match Inventory::commit(&order).await {
+match order.commit().await {
     Ok(sold) => println!("{} lines sold", sold.len()),
     Err(error) if error.is_hold_expired() => { /* hold again, then commit */ }
     Err(error) => return Err(error),
@@ -202,12 +220,14 @@ match Inventory::commit(&order).await {
 # Ok(()) }
 ```
 
-- `transfer` adds the cart's quantity to any hold the order has of the same variant. When the
+- `transfer_holds_to` adds the cart's quantity to any hold the order has of the same variant. When the
   holds' `counted` flags differ (a variant's tracking changed between them), the merge writes one
   `Hold` movement for the difference, so `held` always equals what the active counted holds keep.
 - A moved hold keeps its id, and the order owns it: the cart's old `Hold` value, read before the
   transfer, is refused with `HoldMoved` by `release()` and `commit()`, and the order's hold stays.
-  Use what `transfer` returned, or read the holds again (`order.holds().get()`).
+  Use what `transfer_holds_to` returned, or read the holds again (`order.holds().get()`).
+- Both are safe to replay: a checkout or payment request sent twice finds nothing left to move or
+  sell the second time, and returns `Ok(vec![])`. `.key(..)` is for adjustments only.
 - `commit` refuses a hold past its time with `HoldExpired` and sells none: the customer's hold
   ran out, so hold again, then commit. Stock leaves the shelf at payment; shipping is another
   package's.
@@ -220,20 +240,23 @@ match Inventory::commit(&order).await {
 # use laravel_inventory::prelude::*;
 # #[laravel::model::model] pub struct Cart { pub id: u64 }
 # impl HoldsStock for Cart {}
-# async fn example(cart: Cart, hold: Hold) -> laravel::Result<()> {
-Inventory::release(&cart).await?;                         // an emptied cart gives every hold back
-hold.release().await?;                                    // or one at a time
+# async fn example(cart: Cart, variant: Variant, hold: Hold) -> laravel::Result<()> {
+cart.release().await?;                                    // an emptied cart gives every hold back
+cart.release().only(&variant).await?;                     // a removed line gives back one variant's
+hold.release().await?;                                    // or a hold you have
 let expired = Inventory::sweep().await?;                  // what `inventory:sweep` runs: how many
 # let _ = expired;
 # Ok(()) }
 ```
 
 - `inventory:sweep` is scheduled every minute, on every server at once: each hold expires once,
-  whichever server gets there first. Run it by hand with `cargo run -- inventory:sweep`.
+  whichever server gets there first. Run it by hand with `cargo run -- inventory:sweep`: it
+  prints `Expired 1 hold.` (or `N holds.`) as a status line on stderr, which a test reads with
+  `assert_error_output_contains`.
 - Times are the database's: `expires_at` is written and compared with the database clock, so
   servers whose clocks disagree still agree on what has expired.
 - A hold past its time is expired whether or not the sweep has run: a new hold of the owner's, or
-  a `transfer`, expires it first, and `commit` refuses it.
+  a transfer, expires it first, and `commit` refuses it.
 - A stock row whose holds can't expire, such as one whose `held` was edited by hand, is logged at
   `error` with its `stock_level_id` and skipped, so the rest still expire.
 
@@ -246,14 +269,14 @@ let expired = Inventory::sweep().await?;                  // what `inventory:swe
 Inventory::restock(&variant, 24).because("PO-1042").key("po-1042").await?;
 Inventory::correct(&variant, 37).because("stocktake").await?;   // on hand is 37 now
 Inventory::damage(&variant, 2).await?;
-Inventory::returned(&variant, 1).reference(&order).await?;      // each awaits to its Movement
-Inventory::set(&variant).allow_backorder(true).low_stock_at(5).await?;   // awaits to Stock
+Inventory::returned(&variant, 1).reference(&order).await?;      // any model with a u64 or i64 key
+Inventory::settings(&variant).allow_backorder(true).low_stock_at(5).await?;   // awaits to Stock
 # Ok(()) }
 ```
 
 - Each change is a `Movement`: a reason, the change, and the totals after it. The log is
   append-only: a movement can't be changed or deleted, so a mistake is a correcting adjustment.
-- `.key(..)` makes it once: a second adjustment with the same key on the variant returns the first
+- Each awaits to its `Movement`. `.key(..)` makes it once: a second adjustment with the same key on the variant returns the first
   movement and records no event, so a webhook delivered twice restocks once. One with another
   reason or quantity is `KeyReused`. A key has 1 to 128 characters.
 - A quantity or count is at most 1,000,000,000, as is `low_stock_at`.
@@ -262,7 +285,7 @@ Inventory::set(&variant).allow_backorder(true).low_stock_at(5).await?;   // awai
   record.
 - Adjustments to a variant that isn't tracked still count, so turning tracking on later starts from
   a real count.
-- `Inventory::set` changes the settings only: no movement, no event.
+- `Inventory::settings` changes the settings only: no movement, no event.
 
 ## Low-stock events
 
@@ -287,7 +310,8 @@ back. The others are `StockHeld`, `StockReleased` (a release or an expiry), `Sto
 `StockAdjusted`.
 
 - Each event is written to an outbox in the transaction that made the change, so a rolled-back
-  change records none, and published after it by a one-second tick on every server.
+  change records none, and published after it by a one-second tick that `serve` runs on every
+  server. A `#[listener(queued)]` then waits in the queue until a `queue:work` runs it.
 - Delivery is **at least once**: a crash before the mark publishes again. A listener that mustn't
   run twice wraps its work in `Inbox::once(consumer, event.id, ..)`, as above.
 
@@ -301,10 +325,17 @@ use laravel_inventory::testing;
 
 # async fn example(cart: Cart) -> laravel::Result<()> {
 let variant = testing::variant(10).await;                 // an Active one-variant product, 10 on hand
-Inventory::hold(&variant, 2).for_(&cart).await?;
+let hold = cart.hold(&variant, 2).await?;
 testing::assert_available(&variant, 8).await;
 testing::assert_held(&variant, 2).await;
 testing::assert_moved(&variant, MovementReason::Hold, 2).await;
+
+testing::expire(&hold).await;                             // its time ran out: the sweep expires it
+assert_eq!(Inventory::sweep().await?, 1);
+testing::assert_available(&variant, 10).await;
+
+let low = testing::low_stock(variant.id, 2, 5);           // a LowStock for a listener's test
+laravel::event::dispatch(low).await?;
 # Ok(()) }
 ```
 
@@ -313,35 +344,85 @@ they found (`variant 3 has 10 available (10 on hand, 0 held), not 9`). `assert_m
 variant's newest movement with that reason: held for a `Hold`, `Release` or `Expire`, and on hand
 for the rest.
 
+- Waiting out `expires_in` can't expire a hold in a `#[laravel::test]`: the test runs in one
+  transaction, and PostgreSQL's clock stands still inside one. `testing::expire(&hold)` makes it
+  run out now.
+- `Stock` is `Serialize`, so a handler can return `Json(variant.stock().await?)`.
+
 ## Organizations
 
 With the `organization` feature, each laravel-organization organization has a catalogue of its own:
-its own handles and SKUs, found from the current organization.
+its own handles and SKUs, found from the current organization. The app sets up laravel-organization
+as its README says:
+
+```toml
+laravel-inventory = { git = "https://github.com/riseno/laravel-inventory", rev = "<commit>", features = ["organization"] }
+laravel-organization = "0.2"
+```
+
+```rust,no_run
+# #[cfg(feature = "organization")]
+# mod example {
+use laravel::auth::Authenticate;
+use laravel_organization::OrganizationServiceProvider;
+use laravel_organization::prelude::*;
+# #[laravel::model::model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, pub email: String, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+
+# fn example(providers: &mut laravel::foundation::Providers, route: &mut laravel::routing::Router) {
+providers.add(OrganizationServiceProvider::<User>::new());     // src/app.rs
+route.middleware((Authenticate, IdentifyOrganization)).group(|route| {   // src/routes/api.rs
+    // the shop's routes, where the signed-in member's organization is current
+# let _ = route;
+});
+# }
+impl HasOrganizations for User {}                              // src/models/user.rs
+# }
+```
 
 ```rust,no_run
 # #[cfg(feature = "organization")]
 # mod example {
 # use laravel_inventory::prelude::*;
-use laravel_organization::Organization;
+use laravel_organization::prelude::*;   // Organization, Scoped, BelongsToTenant
 
-# async fn example(acme: Organization) -> laravel::Result<()> {
+# #[laravel::model::model] pub struct Cart { pub id: u64 }
+# impl HoldsStock for Cart {}
+# async fn example(acme: Organization, cart: Cart, id: i64) -> laravel::Result<()> {
 // In a request IdentifyOrganization resolved: the current organization's mug
 let mug = Product::make("Mug").price(Money::of("9.00", "USD")?).sku("MUG").await?;
+let variant = Variant::scoped().find(id).await?;   // None if it's another organization's
 
-// Anywhere else, name the organization
+// Anywhere else, such as a guest's storefront, name the organization
 let found = acme.execute(|| Variant::find_by_sku("MUG")).await?;
+if let Some(variant) = found {
+    cart.hold(&variant, 1).in_organization(&acme).await?;   // NotInOrganization if it isn't acme's
+}
 # Ok(()) }
+
+// GET /variants/{variant}: another organization's variant is a 404
+pub async fn show(Scoped(variant): Scoped<Variant>) -> laravel::Result<String> {
+    Ok(format!("{} available", variant.stock().await?.available))
+}
 # }
 ```
 
 - Products and variants get the current organization's id when they're made; outside any
   organization it's 0, as without the feature, so turning it on needs no migration.
 - `find_by_handle`, `find_by_sku` and `Product::active()` look only in the current organization.
-  `Product::find(id)`, `Variant::find(id)` and `Product::query()` aren't filtered, so an id from a
-  request may be another organization's.
-- When an organization is current, a hold, an adjustment, `Inventory::set` or `add_value` on
-  another's variant or product is refused with `NotInOrganization` (a 404), and nothing changes.
-  With none current, as in a console command, they work on any.
+- **Plain `Product::find(id)`, `Variant::find(id)`, `query()` and the default route binding (a
+  `Variant` handler argument) aren't scoped**, so an id from a request may be another
+  organization's: laravel-rust 0.3's `#[model]` makes them with no scope. The scoped ones are
+  laravel-organization's, as `Product` and `Variant` are `BelongsToTenant`:
+  `Variant::scoped().find(id)` and the `Scoped<Variant>` route extractor, where another
+  organization's variant is `None` or a 404. `Variant::without_organization_scope()` reads every
+  organization's, for an admin report. With no organization current, `scoped()` finds nothing.
+- When an organization is current, a hold, an adjustment, `Inventory::settings`, `add_value`,
+  `activate`, `archive` or `draft` on another's variant or product is refused with
+  `NotInOrganization` (a 404), and nothing changes. With none current, as in a console command,
+  they work on any.
+- A guest has no organization current (`IdentifyOrganization` is for members), so a storefront
+  names the shop: `cart.hold(&variant, n).in_organization(&shop)` is checked as the current
+  organization is, and `shop.execute(|| Product::find_by_handle("tee"))` finds in it.
 - Stock, holds and movements follow their variant: they're not filtered themselves.
 - A queued job runs in no organization unless its `middleware()` is laravel-organization's
   `InOrganization`.
@@ -404,8 +485,8 @@ These are the defaults the package chose. Most can be set; none is a promise you
 # async fn example(variant: Variant, one: Cart, two: Cart) -> laravel::Result<()> {
 // 5 on hand, and two servers hold 3 at once: one does, the other gets NotEnoughStock
 let (first, second) = tokio::join!(
-    Inventory::hold(&variant, 3).for_(&one),
-    Inventory::hold(&variant, 3).for_(&two),
+    one.hold(&variant, 3),
+    two.hold(&variant, 3),
 );
 # Ok(()) }
 ```

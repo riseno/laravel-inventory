@@ -6,7 +6,7 @@ use crate::Error;
 /// One variant's stock at one location: every variant's is location 0 until locations come.
 /// `on_hand` and `held` change only through `Inventory`, which writes a movement for each
 /// change, so the model refuses to change them itself; the settings, such as `low_stock_at`,
-/// change through `Inventory::set(&variant)`.
+/// change through `Inventory::settings(&variant)`.
 ///
 /// ```no_run
 /// use laravel_inventory::StockLevel;
@@ -48,6 +48,7 @@ impl Hooks for StockLevel {
         let stocked = |column| draft.get(column).is_some_and(|n| *n != 0);
         if stocked(Self::on_hand) || stocked(Self::held) {
             return Err(Error::invalid(
+                "Stock can't change that way.",
                 "A stock row starts at 0 on hand and 0 held, as the movement log would miss anything else: make it, then use Inventory::restock(..)",
             )
             .into());
@@ -57,10 +58,13 @@ impl Hooks for StockLevel {
 
     async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
         if changes.has(Self::on_hand) || changes.has(Self::held) {
-            return Err(Error::invalid(format!(
-                "Stock row {} can't change on hand or held itself, as the movement log would miss it: use Inventory::restock(..), Inventory::correct(..) or Inventory::hold(..)",
-                self.id
-            ))
+            return Err(Error::invalid(
+                "Stock can't change that way.",
+                format!(
+                    "Stock row {} can't change on hand or held itself, as the movement log would miss it: use Inventory::restock(..), Inventory::correct(..) or cart.hold(..)",
+                    self.id
+                ),
+            )
             .into());
         }
         Ok(())
@@ -68,7 +72,7 @@ impl Hooks for StockLevel {
 }
 
 /// What [`Variant::stock`](crate::Variant::stock) reads: on hand, held, available, and how the
-/// variant is stocked.
+/// variant is stocked. A handler can return it as JSON.
 ///
 /// ```
 /// use laravel_inventory::Stock;
@@ -76,8 +80,12 @@ impl Hooks for StockLevel {
 /// let none = Stock::default();
 /// assert_eq!(none.available, 0);
 /// assert!(!none.in_stock());
+/// assert_eq!(
+///     serde_json::to_string(&none).unwrap(),
+///     r#"{"on_hand":0,"held":0,"available":0,"tracked":true,"allow_backorder":false,"low_stock_at":null}"#
+/// );
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct Stock {
     /// What's on the shelf, sold or not.

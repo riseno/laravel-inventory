@@ -84,7 +84,10 @@ impl Hooks for Movement {
 }
 
 fn append_only(id: i64) -> Error {
-    Error::invalid(format!(
-        "Movement {id} can't change: the log is append-only, so write a correcting adjustment, such as Inventory::correct(..)"
-    ))
+    Error::invalid(
+        "The stock log can't change.",
+        format!(
+            "Movement {id} can't change: the log is append-only, so write a correcting adjustment, such as Inventory::correct(..)"
+        ),
+    )
 }

@@ -1,6 +1,7 @@
-//! Holds: what a cart keeps while it shops and an order keeps until it's paid. Every change takes
-//! the stock row's lock first, then its holds, and moves stock only through the engine; every
-//! status change is one conditional update, so a hold leaves `Active` once.
+//! Holds: what a cart keeps while it shops and an order keeps until it's paid, through
+//! [`HoldsStock`]'s calls. Every change takes the stock row's lock first, then its holds, and
+//! moves stock only through the engine; every status change is one conditional update, so a hold
+//! leaves `Active` once.
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
@@ -8,6 +9,8 @@ use std::pin::Pin;
 use laravel::db::{self, col, values};
 use laravel::time::ExactDuration;
 
+#[cfg(doc)]
+use crate::HoldsStock;
 use crate::events::outbox;
 use crate::integrations::organization;
 use crate::models::owner::Owner;
@@ -15,8 +18,8 @@ use crate::stock::change::{self, Change, Outcome};
 use crate::stock::config::LONGEST_HOLD;
 use crate::stock::{Inventory, InventoryConfig, at_most, clock, latest};
 use crate::{
-    Error, Hold, HoldStatus, HoldsStock, MovementReason, StockCommitted, StockHeld, StockLevel,
-    StockReleased, Variant,
+    Error, Hold, HoldStatus, MovementReason, StockCommitted, StockHeld, StockLevel, StockReleased,
+    Variant,
 };
 
 const ATTEMPTS: u32 = 5;
@@ -25,97 +28,6 @@ const HOLDS: &str = "inventory_holds";
 const BATCH: u64 = 100;
 
 impl Inventory {
-    /// Hold `quantity` of `variant`, for the owner [`for_`](HoldRequest::for_) names. A hold
-    /// *sets* what the owner keeps: holding 3 after holding 2 keeps 3, and starts the time again.
-    ///
-    /// ```no_run
-    /// use laravel_inventory::prelude::*;
-    ///
-    /// # async fn example(variant: Variant, cart: impl HoldsStock) -> laravel::Result<()> {
-    /// let hold = Inventory::hold(&variant, 2).for_(&cart).await?;
-    /// Inventory::hold(&variant, 3).for_(&cart).expires_in(30.minutes()).await?;
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Awaited, [`Error::NotEnoughStock`] when the variant has too few available,
-    /// [`Error::NotForSale`] when it or its product isn't `Active`, and
-    /// [`Error::NotInOrganization`] when an organization is current and the variant is
-    /// another's: nothing was held. [`Error::Invalid`] for a quantity below 1 or over
-    /// 1,000,000,000, or a time under a second or over 30 days.
-    pub fn hold(variant: &Variant, quantity: i64) -> HoldRequest {
-        HoldRequest {
-            variant: variant.clone(),
-            quantity,
-        }
-    }
-
-    /// Give back every active hold of `owner`, such as a cart that was emptied, in one
-    /// transaction. Returns them, `Released`; none is `Ok(vec![])`.
-    ///
-    /// ```no_run
-    /// use laravel_inventory::prelude::*;
-    ///
-    /// # async fn example(cart: impl HoldsStock) -> laravel::Result<()> {
-    /// let released = Inventory::release(&cart).await?;
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// The database's, when it can't be reached.
-    pub async fn release<M: HoldsStock>(owner: &M) -> laravel::Result<Vec<Hold>> {
-        end_all(owner.holds(), HoldStatus::Released).await
-    }
-
-    /// Sell every active hold of `owner`, such as an order that was paid, in one transaction:
-    /// each one's quantity leaves both held and on hand. Returns them, `Committed`; none is
-    /// `Ok(vec![])`.
-    ///
-    /// ```no_run
-    /// use laravel_inventory::prelude::*;
-    ///
-    /// # async fn example(order: impl HoldsStock) -> laravel::Result<()> {
-    /// let sold = Inventory::commit(&order).await?;
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`Error::HoldExpired`] when one of the holds ran out of time, and none is committed: hold
-    /// again, then commit.
-    pub async fn commit<M: HoldsStock>(owner: &M) -> laravel::Result<Vec<Hold>> {
-        end_all(owner.holds(), HoldStatus::Committed).await
-    }
-
-    /// Move every active hold of `from` to `to`, such as a cart's to its order at checkout, in
-    /// one transaction, so nothing can take the stock between them. A variant `to` holds already
-    /// gets `from`'s quantity added. Awaits to `to`'s holds that came from `from`, with their
-    /// time started again.
-    ///
-    /// ```no_run
-    /// use laravel_inventory::prelude::*;
-    ///
-    /// # async fn example(cart: impl HoldsStock, order: impl HoldsStock) -> laravel::Result<()> {
-    /// let holds = Inventory::transfer(&cart, &order).expires_in(60.minutes()).await?;
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Awaited, [`Error::HoldExpired`] when one of `from`'s holds ran out of time, and nothing
-    /// moved: hold again, then transfer. [`Error::Invalid`] when `from` and `to` are one owner,
-    /// or for a time under a second or over 30 days.
-    pub fn transfer<M: HoldsStock, N: HoldsStock>(from: &M, to: &N) -> PendingTransfer {
-        PendingTransfer {
-            holds: from.holds(),
-            from: Owner::of(from),
-            to: Owner::of(to),
-            expires_in: None,
-        }
-    }
-
     /// Expire the holds whose time is up, giving their stock back: what `inventory:sweep` runs
     /// every minute. Safe on every server at once: each hold expires once. Returns how many
     /// expired. A stock row whose holds it can't expire, such as one whose `held` was edited by
@@ -204,8 +116,8 @@ impl Hold {
     /// # Errors
     ///
     /// [`Error::HoldNotActive`] when it was released, expired or committed already, and
-    /// [`Error::HoldMoved`] when [`Inventory::transfer`] moved it to another owner since this
-    /// value was read.
+    /// [`Error::HoldMoved`] when [`transfer_holds_to`](HoldsStock::transfer_holds_to) moved it to
+    /// another owner since this value was read.
     pub async fn release(&self) -> laravel::Result<Self> {
         self.finish(HoldStatus::Released).await
     }
@@ -222,8 +134,8 @@ impl Hold {
     ///
     /// [`Error::HoldExpired`] when its time ran out: hold again, then commit.
     /// [`Error::HoldNotActive`] when it was released, expired or committed already, and
-    /// [`Error::HoldMoved`] when [`Inventory::transfer`] moved it to another owner since this
-    /// value was read.
+    /// [`Error::HoldMoved`] when [`transfer_holds_to`](HoldsStock::transfer_holds_to) moved it to
+    /// another owner since this value was read.
     pub async fn commit(&self) -> laravel::Result<Self> {
         self.finish(HoldStatus::Committed).await
     }
@@ -250,34 +162,8 @@ impl Hold {
     }
 }
 
-/// A hold that needs an owner: [`for_`](Self::for_) names it.
-#[derive(Clone, Debug)]
-pub struct HoldRequest {
-    variant: Variant,
-    quantity: i64,
-}
-
-impl HoldRequest {
-    /// Hold it for `owner`, such as a cart. `for` is a keyword, so it's `for_`.
-    ///
-    /// ```no_run
-    /// use laravel_inventory::prelude::*;
-    ///
-    /// # async fn example(variant: Variant, cart: impl HoldsStock) -> laravel::Result<()> {
-    /// let hold = Inventory::hold(&variant, 2).for_(&cart).await?;
-    /// # Ok(()) }
-    /// ```
-    pub fn for_<M: HoldsStock>(self, owner: &M) -> PendingHold {
-        PendingHold {
-            variant: self.variant,
-            quantity: self.quantity,
-            owner: Owner::of(owner),
-            expires_in: None,
-        }
-    }
-}
-
 /// A hold for an owner, written when it's awaited: to a [`Hold`].
+/// [`HoldsStock::hold`] starts one.
 #[derive(Clone, Debug)]
 #[must_use = "a hold does nothing until it's awaited"]
 pub struct PendingHold {
@@ -285,16 +171,27 @@ pub struct PendingHold {
     quantity: i64,
     owner: Owner,
     expires_in: Option<ExactDuration>,
+    organization: Option<i64>,
 }
 
 impl PendingHold {
+    pub(crate) fn new(owner: Owner, variant: &Variant, quantity: i64) -> Self {
+        Self {
+            variant: variant.clone(),
+            quantity,
+            owner,
+            expires_in: None,
+            organization: None,
+        }
+    }
+
     /// How long it lasts; by default `INVENTORY_HOLD_MINUTES`, 15 minutes.
     ///
     /// ```no_run
     /// use laravel_inventory::prelude::*;
     ///
     /// # async fn example(variant: Variant, cart: impl HoldsStock) -> laravel::Result<()> {
-    /// Inventory::hold(&variant, 1).for_(&cart).expires_in(30.minutes()).await?;
+    /// cart.hold(&variant, 1).expires_in(30.minutes()).await?;
     /// # Ok(()) }
     /// ```
     pub fn expires_in(mut self, duration: impl Into<ExactDuration>) -> Self {
@@ -302,17 +199,45 @@ impl PendingHold {
         self
     }
 
+    /// Hold it only when the variant is `organization`'s, checked as the current organization
+    /// is: for a storefront's guest, who has no organization current, buying from one shop.
+    /// Another's variant is [`Error::NotInOrganization`], and nothing was held.
+    ///
+    /// ```no_run
+    /// use laravel_inventory::prelude::*;
+    /// use laravel_organization::Organization;
+    ///
+    /// # async fn example(cart: impl HoldsStock, variant: Variant, shop: Organization) -> laravel::Result<()> {
+    /// cart.hold(&variant, 1).in_organization(&shop).await?;
+    /// # Ok(()) }
+    /// ```
+    #[cfg(feature = "organization")]
+    pub fn in_organization(mut self, organization: &laravel_organization::Organization) -> Self {
+        self.organization = Some(organization.id);
+        self
+    }
+
     async fn hold(self) -> laravel::Result<Hold> {
         let quantity = self.quantity;
         if quantity < 1 {
-            return Err(Error::invalid(format!(
-                "Inventory::hold(&variant, {quantity}) holds nothing: give a quantity of 1 or more, or release the hold with hold.release()"
-            ))
+            return Err(Error::invalid(
+                "A quantity must be 1 or more.",
+                format!(
+                    "cart.hold(&variant, {quantity}) holds nothing, so nothing changed: give a quantity of 1 or more, or release the hold with cart.release().only(&variant)"
+                ),
+            )
             .into());
         }
-        at_most("Inventory::hold(&variant, quantity)", quantity)?;
+        at_most("A quantity", quantity)?;
         let seconds = seconds(self.expires_in)?;
-        organization::check(self.variant.organization_id, self.variant.product_id)?;
+        let organization = self
+            .organization
+            .unwrap_or_else(organization::current_organization);
+        organization::check_in(
+            organization,
+            self.variant.organization_id,
+            self.variant.product_id,
+        )?;
         let variant = self.variant.id;
         if !self.variant.on_sale().await? {
             return Err(Error::NotForSale {
@@ -396,7 +321,45 @@ impl IntoFuture for PendingHold {
     }
 }
 
+/// A release of an owner's holds, made when it's awaited: to the holds released.
+/// [`HoldsStock::release`] starts one.
+#[derive(Clone, Debug)]
+#[must_use = "a release does nothing until it's awaited"]
+pub struct PendingRelease {
+    holds: db::Builder<Hold>,
+}
+
+impl PendingRelease {
+    pub(crate) const fn new(holds: db::Builder<Hold>) -> Self {
+        Self { holds }
+    }
+
+    /// Release only the hold of `variant`, such as a line taken out of a cart. With none, it's
+    /// `Ok(vec![])`.
+    ///
+    /// ```no_run
+    /// use laravel_inventory::prelude::*;
+    ///
+    /// # async fn example(cart: impl HoldsStock, variant: Variant) -> laravel::Result<()> {
+    /// cart.release().only(&variant).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn only(self, variant: &Variant) -> Self {
+        Self::new(self.holds.filter(Hold::variant_id.eq(variant.id)))
+    }
+}
+
+impl IntoFuture for PendingRelease {
+    type Output = laravel::Result<Vec<Hold>>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(end_all(self.holds, HoldStatus::Released))
+    }
+}
+
 /// A transfer of one owner's holds to another, made when it's awaited: to the holds that came.
+/// [`HoldsStock::transfer_holds_to`] starts one.
 #[derive(Clone, Debug)]
 #[must_use = "a transfer does nothing until it's awaited"]
 pub struct PendingTransfer {
@@ -407,13 +370,22 @@ pub struct PendingTransfer {
 }
 
 impl PendingTransfer {
+    pub(crate) const fn new(holds: db::Builder<Hold>, from: Owner, to: Owner) -> Self {
+        Self {
+            holds,
+            from,
+            to,
+            expires_in: None,
+        }
+    }
+
     /// How long the holds last from now; by default `INVENTORY_HOLD_MINUTES`, 15 minutes.
     ///
     /// ```no_run
     /// use laravel_inventory::prelude::*;
     ///
     /// # async fn example(cart: impl HoldsStock, order: impl HoldsStock) -> laravel::Result<()> {
-    /// Inventory::transfer(&cart, &order).expires_in(60.minutes()).await?;
+    /// cart.transfer_holds_to(&order).expires_in(60.minutes()).await?;
     /// # Ok(()) }
     /// ```
     pub fn expires_in(mut self, duration: impl Into<ExactDuration>) -> Self {
@@ -424,7 +396,8 @@ impl PendingTransfer {
     async fn transfer(self) -> laravel::Result<Vec<Hold>> {
         if self.from == self.to {
             return Err(Error::invalid(
-                "Inventory::transfer(&from, &to) needs two owners, and these are one: transfer a cart's holds to its order",
+                "Holds can't move to the owner that has them.",
+                "owner.transfer_holds_to(&to) needs two owners, and these are one, so nothing moved: transfer a cart's holds to its order",
             )
             .into());
         }
@@ -519,7 +492,10 @@ impl IntoFuture for PendingTransfer {
 
 /// End each hold `holds` finds as `status`, in one transaction that locks their stock rows
 /// first. A commit commits every one, or none when one's time is up.
-async fn end_all(holds: db::Builder<Hold>, status: HoldStatus) -> laravel::Result<Vec<Hold>> {
+pub(crate) async fn end_all(
+    holds: db::Builder<Hold>,
+    status: HoldStatus,
+) -> laravel::Result<Vec<Hold>> {
     let levels = holds.clone().pluck(Hold::stock_level_id).await?;
     if levels.is_empty() {
         return Ok(vec![]);
@@ -684,15 +660,21 @@ fn seconds(expires_in: Option<ExactDuration>) -> laravel::Result<i64> {
     let duration = expires_in.unwrap_or_else(|| InventoryConfig::current().hold_for);
     let seconds = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
     if seconds < 1 {
-        return Err(Error::invalid(format!(
-            "a hold that lasts {duration} runs out at once: give it a second or more, such as .expires_in(15.minutes())"
-        ))
+        return Err(Error::invalid(
+            "A hold must last at least a second.",
+            format!(
+                "a hold that lasts {duration} runs out at once, so nothing changed: give it a second or more, such as .expires_in(15.minutes())"
+            ),
+        )
         .into());
     }
     if seconds > LONGEST_HOLD {
-        return Err(Error::invalid(format!(
-            "a hold that lasts {duration} keeps the stock from everyone else for longer than the 30 days a hold can: give it 30 days or less, such as .expires_in(60.minutes())"
-        ))
+        return Err(Error::invalid(
+            "A hold can last at most 30 days.",
+            format!(
+                "a hold that lasts {duration} keeps the stock from everyone else for longer than the 30 days a hold can, so nothing changed: give it 30 days or less, such as .expires_in(60.minutes())"
+            ),
+        )
         .into());
     }
     Ok(seconds)

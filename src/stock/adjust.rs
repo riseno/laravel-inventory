@@ -1,4 +1,4 @@
-//! Step 4: `Inventory::restock`, `correct`, `damage`, `returned` and `set`, through
+//! Step 4: `Inventory::restock`, `correct`, `damage`, `returned` and `settings`, through
 //! `change::apply`.
 
 use std::future::{Future, IntoFuture};
@@ -83,11 +83,11 @@ impl Inventory {
     /// use laravel_inventory::prelude::*;
     ///
     /// # async fn example(variant: Variant) -> laravel::Result<()> {
-    /// let stock = Inventory::set(&variant).allow_backorder(true).low_stock_at(5).await?;
+    /// let stock = Inventory::settings(&variant).allow_backorder(true).low_stock_at(5).await?;
     /// assert_eq!(stock.low_stock_at, Some(5));
     /// # Ok(()) }
     /// ```
-    pub fn set(variant: &Variant) -> PendingSettings {
+    pub fn settings(variant: &Variant) -> PendingSettings {
         PendingSettings {
             variant: variant.clone(),
             tracked: None,
@@ -188,26 +188,38 @@ impl PendingAdjustment {
     async fn adjust(self) -> laravel::Result<Movement> {
         let correct = self.reason == MovementReason::Correct;
         if correct && self.quantity < 0 {
-            return Err(Error::invalid(format!(
-                "Inventory::correct(&variant, {}) would count fewer than none, so nothing changed: give the count on the shelf, 0 or more",
-                self.quantity
-            ))
+            return Err(Error::invalid(
+                "A count can't be below 0.",
+                format!(
+                    "Inventory::correct(&variant, {}) would count fewer than none, so nothing changed: give the count on the shelf, 0 or more",
+                    self.quantity
+                ),
+            )
             .into());
         }
         if !correct && self.quantity < 1 {
-            return Err(Error::invalid(format!(
-                "An adjustment of {} changes nothing: give a quantity of 1 or more, or set the count with Inventory::correct(&variant, on_hand)",
-                self.quantity
-            ))
+            return Err(Error::invalid(
+                "A quantity must be 1 or more.",
+                format!(
+                    "An adjustment of {} changes nothing: give a quantity of 1 or more, or set the count with Inventory::correct(&variant, on_hand)",
+                    self.quantity
+                ),
+            )
             .into());
         }
-        at_most("The adjustment's quantity", self.quantity)?;
+        at_most(
+            if correct { "A count" } else { "A quantity" },
+            self.quantity,
+        )?;
         if let Some(key) = &self.key
             && (key.trim().is_empty() || key.chars().count() > LONGEST_KEY)
         {
-            return Err(Error::invalid(format!(
-                "The key `{key}` is blank or over {LONGEST_KEY} characters, so nothing changed: give .key(..) 1 to {LONGEST_KEY}, such as \"PO-1042\""
-            ))
+            return Err(Error::invalid(
+                format!("A key must have 1 to {LONGEST_KEY} characters."),
+                format!(
+                    "The key `{key}` is blank or over {LONGEST_KEY} characters, so nothing changed: give .key(..) 1 to {LONGEST_KEY}, such as \"PO-1042\""
+                ),
+            )
             .into());
         }
         organization::check(self.variant.organization_id, self.variant.product_id)?;
@@ -255,7 +267,7 @@ impl PendingAdjustment {
                 Outcome::Refused(row) => Err(Error::BelowHeld {
                     variant_id: row.variant_id,
                     held: row.held,
-                    on_hand: row.on_hand + on_hand,
+                    on_hand_after: row.on_hand + on_hand,
                 }
                 .into()),
             }
@@ -280,7 +292,7 @@ impl IntoFuture for PendingAdjustment {
 /// use laravel_inventory::prelude::*;
 ///
 /// # async fn example(variant: Variant) -> laravel::Result<()> {
-/// let stock = Inventory::set(&variant).tracked(false).await?;
+/// let stock = Inventory::settings(&variant).tracked(false).await?;
 /// assert!(stock.in_stock());
 /// # Ok(()) }
 /// ```
@@ -305,7 +317,7 @@ impl PendingSettings {
     ///
     /// ```no_run
     /// # async fn example(variant: laravel_inventory::Variant) -> laravel::Result<()> {
-    /// laravel_inventory::Inventory::set(&variant).tracked(false).await?;
+    /// laravel_inventory::Inventory::settings(&variant).tracked(false).await?;
     /// # Ok(()) }
     /// ```
     pub const fn tracked(mut self, tracked: bool) -> Self {
@@ -317,7 +329,7 @@ impl PendingSettings {
     ///
     /// ```no_run
     /// # async fn example(variant: laravel_inventory::Variant) -> laravel::Result<()> {
-    /// laravel_inventory::Inventory::set(&variant).allow_backorder(true).await?;
+    /// laravel_inventory::Inventory::settings(&variant).allow_backorder(true).await?;
     /// # Ok(()) }
     /// ```
     pub const fn allow_backorder(mut self, allow: bool) -> Self {
@@ -330,8 +342,8 @@ impl PendingSettings {
     ///
     /// ```no_run
     /// # async fn example(variant: laravel_inventory::Variant) -> laravel::Result<()> {
-    /// laravel_inventory::Inventory::set(&variant).low_stock_at(5).await?;
-    /// laravel_inventory::Inventory::set(&variant).low_stock_at(None).await?;
+    /// laravel_inventory::Inventory::settings(&variant).low_stock_at(5).await?;
+    /// laravel_inventory::Inventory::settings(&variant).low_stock_at(None).await?;
     /// # Ok(()) }
     /// ```
     pub fn low_stock_at(mut self, threshold: impl Into<Option<i64>>) -> Self {
@@ -343,13 +355,16 @@ impl PendingSettings {
         if let Some(Some(threshold)) = self.low_stock_at
             && threshold < 0
         {
-            return Err(Error::invalid(format!(
-                "low_stock_at({threshold}) is below 0, so nothing changed: give 0 or more, or None to record no LowStock"
-            ))
+            return Err(Error::invalid(
+                "A low-stock threshold can't be below 0.",
+                format!(
+                    "low_stock_at({threshold}) is below 0, so nothing changed: give 0 or more, or None to record no LowStock"
+                ),
+            )
             .into());
         }
         if let Some(Some(threshold)) = self.low_stock_at {
-            at_most("low_stock_at", threshold)?;
+            at_most("A low-stock threshold", threshold)?;
         }
         organization::check(self.variant.organization_id, self.variant.product_id)?;
         let level = change::prepare(self.variant.id).await?;
@@ -377,7 +392,7 @@ impl PendingSettings {
                     return Err(Error::BelowHeld {
                         variant_id: row.variant_id,
                         held: row.held,
-                        on_hand: row.on_hand,
+                        on_hand_after: row.on_hand,
                     }
                     .into());
                 }
@@ -422,10 +437,10 @@ mod tests {
                     .await
                     .unwrap();
 
-                let below = |on_hand| Error::BelowHeld {
+                let below = |on_hand_after| Error::BelowHeld {
                     variant_id: variant.id,
                     held: 8,
-                    on_hand,
+                    on_hand_after,
                 };
                 let damaged = Inventory::damage(&variant, 3).await.unwrap_err();
                 assert_eq!(error(&damaged), below(7));
@@ -434,14 +449,14 @@ mod tests {
                 let stock = variant.stock().await.unwrap();
                 assert_eq!((stock.on_hand, stock.held), (10, 8));
 
-                Inventory::set(&variant)
+                Inventory::settings(&variant)
                     .allow_backorder(true)
                     .await
                     .unwrap();
                 let movement = Inventory::damage(&variant, 3).await.unwrap();
                 assert_eq!((movement.on_hand_after, movement.held_after), (7, 8));
 
-                let refused = Inventory::set(&variant)
+                let refused = Inventory::settings(&variant)
                     .allow_backorder(false)
                     .low_stock_at(2)
                     .await

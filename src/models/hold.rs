@@ -70,25 +70,32 @@ pub struct Hold {
 impl Hooks for Hold {
     async fn creating(_draft: &mut Draft<Self>) -> laravel::Result<()> {
         Err(Error::invalid(
-            "A hold is made by Inventory::hold(&variant, quantity).for_(&owner), which takes its stock",
+            "Stock can't change that way.",
+            "A hold is made by owner.hold(&variant, quantity), which takes its stock",
         )
         .into())
     }
 
     async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
-        Err(Error::invalid(format!(
-            "Hold {} changes through Inventory: hold again to set its quantity, or use hold.release(), hold.commit() or Inventory::transfer(..)",
-            self.id
-        ))
+        Err(Error::invalid(
+            "Stock can't change that way.",
+            format!(
+                "Hold {} changes through its owner: hold again to set its quantity, or use hold.release(), hold.commit() or owner.transfer_holds_to(..)",
+                self.id
+            ),
+        )
         .into())
     }
 
     async fn deleting(&self) -> laravel::Result<()> {
         if self.status == HoldStatus::Active {
-            return Err(Error::invalid(format!(
-                "Hold {} is active, so its stock is still held: release it with hold.release() first",
-                self.id
-            ))
+            return Err(Error::invalid(
+                "Stock can't change that way.",
+                format!(
+                    "Hold {} is active, so its stock is still held: release it with hold.release() first",
+                    self.id
+                ),
+            )
             .into());
         }
         Ok(())
