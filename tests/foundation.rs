@@ -393,6 +393,37 @@ async fn the_inbox_runs_work_once_per_consumer() {
 }
 
 #[tokio::test]
+async fn the_inbox_refuses_a_name_its_columns_would_cut() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let ran = std::sync::atomic::AtomicU32::new(0);
+            let work = async || {
+                ran.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            };
+            let (long_consumer, long_event) = ("c".repeat(129), "e".repeat(27));
+            for (consumer, event) in [
+                (long_consumer.as_str(), "01JEVENT"),
+                ("report", &long_event),
+            ] {
+                let refused = Inbox::once(consumer, event, work).await.unwrap_err();
+                assert!(
+                    matches!(error(&refused), Error::Invalid { .. }),
+                    "{refused}"
+                );
+            }
+            assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(
+                Inbox::once(&"c".repeat(128), &"e".repeat(26), work)
+                    .await
+                    .unwrap()
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn refusals_render_as_json_for_a_client_that_expects_it() {
     let refusal: laravel::Error = Error::NotEnoughStock {
         variant_id: 1,

@@ -191,7 +191,7 @@ or variant is made (0 outside one). `Product::find_by_handle`, `Product::active`
 the current organization's (another's is `None`, or a 404), and
 `Variant::without_organization_scope()` reads every organization's. Plain `Product::find`,
 `Variant::find`, `query()` and the default route binding (a `Variant` handler argument) aren't
-scoped: laravel-rust 0.3's `#[model]` makes them with no scope. With no organization current,
+scoped: laravel-rust 0.4's `#[model]` makes them with no scope. With no organization current,
 `scoped()` finds nothing, as laravel-organization's scope does. Handles and SKUs are unique per organization. Stock rows, holds and movements
 follow their variant. Use `organization.execute(|| ..)` outside a request.
 

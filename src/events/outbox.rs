@@ -181,12 +181,23 @@ impl Inbox {
     ///
     /// # Errors
     ///
-    /// Returns `work`'s error, or fails when the database can't be written.
+    /// Returns `work`'s error, [`Error::Invalid`](crate::Error::Invalid) for a `consumer` over 128
+    /// characters or an `event_id` over 26, or fails when the database can't be written.
     pub async fn once(
         consumer: &str,
         event_id: &str,
         work: impl AsyncFnOnce() -> laravel::Result<()>,
     ) -> laravel::Result<bool> {
+        // `insert_or_ignore` would cut a longer one on MySQL and then skip the work as a repeat.
+        for (what, value, most) in [("consumer", consumer, 128), ("event_id", event_id, 26)] {
+            if value.chars().count() > most {
+                return Err(crate::Error::invalid(
+                    "The event couldn't be recorded.",
+                    format!("Inbox::once's {what} is over {most} characters: give a shorter one"),
+                )
+                .into());
+            }
+        }
         db::transaction(async |_| {
             let first = db::table(INBOX)
                 .insert_or_ignore(

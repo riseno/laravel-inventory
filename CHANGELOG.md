@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0
+
+2026-12-20
+
+Laravel Rust 0.4.0 support. 0.1 is for Laravel Rust 0.3.
+
+- Builds on `laravel-rust =0.4.0`, `laravel-currency` 0.2 and, with the `organization` feature,
+  `laravel-organization` 0.3. Forced changes: none; the public API is the same as 0.1.
+- `Inbox::once` refuses a `consumer` over 128 characters or an `event_id` over 26 with
+  `Error::Invalid`. It writes the mark with `insert_or_ignore`, which on MySQL cuts a string past
+  its column and then skips the work as a repeat (a Laravel Rust 0.4.0 bug). The stock row's
+  `insert_or_ignore` takes only numbers and defaults, so it needs no check.
+- The README installs from crates.io (it still named a git commit).
+- The package has no remember-me login or `RequestGuard`.
+
 ## 0.1.0
 
 2026-12-14
