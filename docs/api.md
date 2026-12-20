@@ -99,7 +99,8 @@ A hold **sets** what the owner keeps of a variant, rather than adding to it, and
 again.
 
 A hold past its time is `Expired` before the sweep runs: `hold` and `transfer_holds_to` expire it
-first, and `commit` refuses it with `HoldExpired`.
+first, and `commit` refuses it with `HoldExpired`. After the sweep, `owner.commit()` with no
+active hold is `HoldExpired` too when the owner's last hold to end is `Expired`.
 
 `release()`, `commit()` and `transfer_holds_to()` are safe to replay: a second call finds nothing
 left to move or sell and returns `Ok(vec![])`. `.key(..)` is for adjustments only.

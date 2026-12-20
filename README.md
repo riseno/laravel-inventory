@@ -229,8 +229,9 @@ match order.commit().await {
 - Both are safe to replay: a checkout or payment request sent twice finds nothing left to move or
   sell the second time, and returns `Ok(vec![])`. `.key(..)` is for adjustments only.
 - `commit` refuses a hold past its time with `HoldExpired` and sells none: the customer's hold
-  ran out, so hold again, then commit. Stock leaves the shelf at payment; shipping is another
-  package's.
+  ran out, so hold again, then commit. It does so after the sweep too: an order with no active
+  hold whose last hold to end expired gets `HoldExpired`, not `Ok(vec![])`. Stock leaves the
+  shelf at payment; shipping is another package's.
 - `hold.commit()` and `hold.release()` do one hold. A hold that isn't `Active` is
   `HoldNotActive { status }`, and one moved since it was read `HoldMoved`.
 
@@ -256,7 +257,8 @@ let expired = Inventory::sweep().await?;                  // what `inventory:swe
 - Times are the database's: `expires_at` is written and compared with the database clock, so
   servers whose clocks disagree still agree on what has expired.
 - A hold past its time is expired whether or not the sweep has run: a new hold of the owner's, or
-  a transfer, expires it first, and `commit` refuses it.
+  a transfer, expires it first, and `commit` refuses it with `HoldExpired`, before the sweep or
+  after.
 - A stock row whose holds can't expire, such as one whose `held` was edited by hand, is logged at
   `error` with its `stock_level_id` and skipped, so the rest still expire.
 

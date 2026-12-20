@@ -96,9 +96,12 @@ async fn request(i: usize, variants: &[Variant]) -> Done {
                 done.ran_out = Some(hold.id);
             }
             done.swept = Inventory::sweep().await.unwrap();
-            match cart.commit().await {
-                Err(e) => assert!(e.is_hold_expired(), "{e}"),
-                Ok(sold) => assert!(sold.is_empty(), "an expired hold sold: {sold:?}"),
+            match (cart.commit().await, done.ran_out) {
+                (Err(e), Some(_)) => assert!(e.is_hold_expired(), "{e}"),
+                (Ok(sold), None) => assert!(sold.is_empty(), "nothing was held: {sold:?}"),
+                (result, ran_out) => {
+                    panic!("hold {ran_out:?} ran out, and paying answered {result:?}")
+                }
             }
         }
         // The scheduler's sweep, which runs on every server.

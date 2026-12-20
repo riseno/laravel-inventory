@@ -356,6 +356,32 @@ async fn a_hold_whose_time_is_up_refuses_to_commit_and_expires_once() {
 }
 
 #[tokio::test]
+async fn a_payment_after_the_sweep_expired_the_holds_is_refused_not_a_replay() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let (shirt, mug) = (on_sale(10).await, on_sale(10).await);
+            let (cart, order) = (cart().await, cart().await);
+            cart.hold(&shirt, 2).await.unwrap();
+            cart.hold(&mug, 1).await.unwrap();
+            for hold in cart.transfer_holds_to(&order).await.unwrap() {
+                testing::expire(&hold).await;
+            }
+            assert_eq!(Inventory::sweep().await.unwrap(), 2);
+
+            assert!(order.commit().await.unwrap_err().is_hold_expired());
+            assert_eq!((stock(&shirt).await, stock(&mug).await), ((10, 0), (10, 0)));
+
+            // Held again and paid, a replay of the payment sells nothing.
+            order.hold(&shirt, 2).await.unwrap();
+            assert_eq!(order.commit().await.unwrap().len(), 1);
+            assert!(order.commit().await.unwrap().is_empty());
+            assert_eq!(stock(&shirt).await, (8, 0));
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn a_sweep_skips_a_stock_row_it_cant_expire_and_carries_on() {
     let cluster = cluster(1).await;
     cluster

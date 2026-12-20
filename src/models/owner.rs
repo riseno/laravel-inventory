@@ -2,7 +2,7 @@ use std::future::Future;
 
 use laravel::model::Model;
 
-use crate::stock::hold::end_all;
+use crate::stock::hold::commit_all;
 use crate::{Hold, HoldStatus, PendingHold, PendingRelease, PendingTransfer, Variant};
 
 /// Who holds stock: the model's table and key. A movement's reference is one too.
@@ -76,7 +76,8 @@ mod private {
 /// ```
 ///
 /// An owner has one hold of each variant. Every call here is safe to send twice: a second
-/// release, commit or transfer finds nothing left and returns `Ok(vec![])`.
+/// release, commit or transfer finds nothing left and returns `Ok(vec![])`. A commit after the
+/// sweep expired the holds is [`Error::HoldExpired`](crate::Error::HoldExpired), not a replay.
 pub trait HoldsStock: Model<Key: OwnerKey> {
     /// Hold `quantity` of `variant`. A hold *sets* what the owner keeps: holding 3 after holding
     /// 2 keeps 3, keeps the hold's id, and starts the time again. Awaited, to the [`Hold`].
@@ -141,7 +142,8 @@ pub trait HoldsStock: Model<Key: OwnerKey> {
     }
 
     /// Sell its active holds, such as an order that was paid, in one transaction: each one's
-    /// quantity leaves both held and on hand. Returns them, `Committed`; none is `Ok(vec![])`.
+    /// quantity leaves both held and on hand. Returns them, `Committed`; none is `Ok(vec![])`,
+    /// such as a payment sent twice.
     ///
     /// ```no_run
     /// # async fn example(order: impl laravel_inventory::HoldsStock) -> laravel::Result<()> {
@@ -152,9 +154,10 @@ pub trait HoldsStock: Model<Key: OwnerKey> {
     /// # Errors
     ///
     /// [`Error::HoldExpired`](crate::Error::HoldExpired) when one of the holds ran out of time,
-    /// and none is committed: hold again, then commit.
+    /// and none is committed, or when it has none left and the last to end expired, as the sweep
+    /// leaves them: hold again, then commit.
     fn commit(&self) -> impl Future<Output = laravel::Result<Vec<Hold>>> + Send {
-        end_all(self.holds(), HoldStatus::Committed)
+        commit_all(Owner::of(self), self.holds())
     }
 
     /// Move its active holds to `to`, such as a cart's to its order at checkout, in one

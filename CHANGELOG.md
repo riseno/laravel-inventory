@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.1
+
+Released on 2026-12-20.
+
+- `owner.commit()` refuses holds the sweep has expired with `HoldExpired`, as it refuses a hold
+  past its time before the sweep. It returned `Ok(vec![])`, the answer to a payment sent twice,
+  so a payment handler that checked only for an error could mark an order paid with no stock
+  taken. With no active hold, the owner's last hold to end decides: `Expired` is `HoldExpired`;
+  committed, released or no hold at all is still `Ok(vec![])`.
+
+### Upgrading
+
+- A payment handler that read an empty `Vec` from `commit()` as "the holds ran out", keeping its
+  own `paid_at` to tell a replay apart, gets `HoldExpired` after the sweep now: handle it as
+  before the sweep, by holding again and committing, or by refusing the payment. An empty `Vec`
+  means only that nothing was left to sell, such as a payment sent twice.
+
 ## 0.2.0
 
 2026-12-20

@@ -520,6 +520,29 @@ pub(crate) async fn end_all(
     .await
 }
 
+/// Sell `owner`'s active holds, which `holds` finds, as [`end_all`] does. Nothing sold is a
+/// payment sent twice, unless the last of the owner's holds to end expired: the sweep got to
+/// them first, so it's [`Error::HoldExpired`], as it is before the sweep.
+pub(crate) async fn commit_all(
+    owner: Owner,
+    holds: db::Builder<Hold>,
+) -> laravel::Result<Vec<Hold>> {
+    let sold = end_all(holds, HoldStatus::Committed).await?;
+    if !sold.is_empty() {
+        return Ok(sold);
+    }
+    let last = Hold::query()
+        .filter(Hold::owner_type.eq(owner.kind) & Hold::owner_id.eq(owner.id))
+        .latest(Hold::updated_at)
+        .latest(Hold::id);
+    match latest(last)?.first().await? {
+        Some(hold) if hold.status == HoldStatus::Expired => {
+            Err(Error::HoldExpired { hold_id: hold.id }.into())
+        }
+        _ => Ok(sold),
+    }
+}
+
 /// End `hold`, read under its stock row's lock, as `status`, with one conditional update: an
 /// expiry only once its time is up, and a commit only before. Gives a counted hold's stock back
 /// through the engine and records the event. `false` when the update changed nothing.
