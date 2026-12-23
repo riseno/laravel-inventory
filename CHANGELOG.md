@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+Released on 2026-12-23.
+
+Laravel Rust 0.5.0 support. 0.2 is for Laravel Rust 0.4.
+
+- Builds on `laravel-rust =0.5.0`, `laravel-currency` 0.3 and, with the `organization` feature,
+  `laravel-organization` 0.5. Forced changes: none; the public API is the same as 0.2.1.
+- Laravel Rust 0.5 runs a write outside a transaction again after a dropped connection. The
+  outbox's lease claim (`attempts + 1`) is the only such write that isn't a plain set: a repeat
+  finds the lease taken and skips the row until the lease runs out, so an event publishes up to a
+  minute later and `attempts` counts at most one extra. Every stock, hold and catalogue write
+  that counts or inserts runs in a transaction.
+
 ## 0.2.1
 
 Released on 2026-12-20.

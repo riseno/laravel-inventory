@@ -7,7 +7,7 @@ append-only movement log, and stock events through an outbox.
 ## At a glance
 
 ```toml
-laravel-inventory = "0.2"   # features: organization
+laravel-inventory = "0.3"   # features: organization
 ```
 
 ```rust,no_run
@@ -53,11 +53,11 @@ Every type, method, error, event, setting and table is in the [reference](docs/a
 
 ## Install
 
-This release is for Laravel Rust 0.4; laravel-inventory 0.1 is for Laravel Rust 0.3.
+This release is for Laravel Rust 0.5; laravel-inventory 0.2 is for Laravel Rust 0.4 and 0.1 for Laravel Rust 0.3.
 
 ```toml
 [dependencies]
-laravel-inventory = "0.2"
+laravel-inventory = "0.3"
 # with organizations: features = ["organization"], and see Organizations
 ```
 
@@ -85,7 +85,7 @@ impl HoldsStock for Cart {}
 Then `cargo run -- migrate`: the package keeps ten tables, `inventory_products`,
 `inventory_product_options`, `inventory_option_values`, `inventory_variants`,
 `inventory_variant_values`, `inventory_stock_levels`, `inventory_holds`, `inventory_movements`,
-`inventory_outbox` and `inventory_inbox`. It needs Laravel Rust 0.4 with a database (SQLite,
+`inventory_outbox` and `inventory_inbox`. It needs Laravel Rust 0.5 with a database (SQLite,
 PostgreSQL or MySQL), and the scheduler's cron entry, as holds expire on a schedule the package
 registers itself:
 
@@ -358,7 +358,7 @@ its own handles and SKUs, found from the current organization. The app sets up l
 as its README says:
 
 ```toml
-laravel-inventory = { version = "0.2", features = ["organization"] }
+laravel-inventory = { version = "0.3", features = ["organization"] }
 laravel-organization = "0.3"
 ```
 
@@ -413,7 +413,7 @@ pub async fn show(Scoped(variant): Scoped<Variant>) -> laravel::Result<String> {
 - `find_by_handle`, `find_by_sku` and `Product::active()` look only in the current organization.
 - **Plain `Product::find(id)`, `Variant::find(id)`, `query()` and the default route binding (a
   `Variant` handler argument) aren't scoped**, so an id from a request may be another
-  organization's: laravel-rust 0.4's `#[model]` makes them with no scope. The scoped ones are
+  organization's: laravel-rust 0.5's `#[model]` makes them with no scope. The scoped ones are
   laravel-organization's, as `Product` and `Variant` are `BelongsToTenant`:
   `Variant::scoped().find(id)` and the `Scoped<Variant>` route extractor, where another
   organization's variant is `None` or a 404. `Variant::without_organization_scope()` reads every
