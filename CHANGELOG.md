@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+Released on 2026-12-27.
+
+Laravel Rust 0.7.0 support. 0.3 is for Laravel Rust 0.5.
+
+- Builds on `laravel-rust =0.7.0`, `laravel-currency` 0.4 and, with the `organization` feature,
+  `laravel-organization` 0.6. Forced changes: none; the public API is the same as 0.3.0.
+
 ## 0.3.0
 
 Released on 2026-12-23.
